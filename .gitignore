@@ -48,3 +48,4 @@ daikin-snapshot.log
 .agent-state.json.tmp
 .day-totals.json
 .day-totals.json.tmp
+probe_instant-*.log
