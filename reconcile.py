@@ -613,6 +613,9 @@ class Reconciler:
         # is genuinely live.
         self._car_finished_at: datetime | None = None
         self._finish_announced = False
+        # Optional: warm the house during a confirmed bonus slot. See
+        # daikin_boost.py. None means off, and nothing below touches it.
+        self.heat = None
 
     # -- inputs ----------------------------------------------------------
 
@@ -1058,6 +1061,9 @@ class Reconciler:
         if not fixed_clock:
             now = utcnow()
         target = desired_slot(slots, now)
+        # The heat pump does not care that the battery is full, so remember
+        # the slot before the SOC and confirmation gates below discard it.
+        live = target
 
         reason = ""
         if target is not None and state.soc is not None:
@@ -1129,6 +1135,8 @@ class Reconciler:
         else:
             action = self.ensure_released(state)
 
+        self._heat_step(live, target, reason, state, now)
+
         log.info("SOC %s  grid %s  ESS %s  enable=%d mode=%d limit=%s "
                  "work=%s -> %s%s",
                  f"{state.soc:.1f}%" if state.soc is not None else "?",
@@ -1141,6 +1149,49 @@ class Reconciler:
         self.write_state(state, action)
         self.send_heartbeat(state, action)
         return action
+
+    def _heat_step(self, live, target, reason, state, now) -> None:
+        """Drive the heat pump boost. Never raises, never delays the battery:
+        it runs after the plant has been dealt with."""
+        if self.heat is None:
+            return
+        try:
+            slot = None
+            # Only an extra bonus dispatch: the guaranteed window is already
+            # covered by the Daikin's own schedule.
+            if live is not None and "dispatch" in live.source:
+                if target is not None:
+                    slot = target        # confirmed, car still going
+                elif reason == " (battery at target)" and \
+                        self._slot_confirmed(live, state):
+                    slot = live          # the battery is full; the house is not
+            result = self.heat.tick(slot, now)
+            if result != "idle":
+                log.info("%s", result)
+        except Exception as exc:                   # noqa: BLE001
+            log.warning("heat boost step failed (%s) -- battery unaffected",
+                        exc)
+
+    def _slot_confirmed(self, slot: Slot, state: PlantState) -> bool:
+        """Has the car shown this dispatch is real, so it bills off-peak?
+
+        The battery path does this inside tick(), but only for slots it is
+        willing to charge on, so a full battery never reaches it.
+        """
+        if not self.confirm_dispatch:
+            return True
+        key = slot.start.isoformat()
+        if key in self._confirmed:
+            return True
+        drawing = (self._zappi_drawing() if self.zappi is not None
+                   else self._ev_drawing(state))
+        if drawing:
+            self._confirmed.add(key)
+            log.info("DISPATCH ACTIVE: the car is drawing, so this slot is "
+                     "really off-peak")
+            return True
+        self._awaiting_confirmation = True
+        return False
 
     def _ev_drawing(self, state: PlantState) -> bool:
         """Charger-agnostic confirmation, from Octopus's own records.
@@ -1488,6 +1539,9 @@ class Reconciler:
             log.error("RELEASE FAILED (%s). The plant may still be under "
                       "Remote EMS control. Run: python3 control.py release",
                       exc)
+        if self.heat is not None:
+            # Do not leave the house boosted when the agent stops.
+            self.heat.release()
 
 
 # --------------------------------------------------------------------------
@@ -1750,6 +1804,14 @@ def main() -> int:
                              "23:30-05:30. Recommended on a plant running "
                              "Sigen AI, which already handles the "
                              "guaranteed window")
+    parser.add_argument("--daikin-boost", type=float, metavar="C",
+                        help="while a confirmed bonus slot is live, raise "
+                             "the Daikin's room setpoint to C degrees and "
+                             "put it back to what its schedule says "
+                             "afterwards. Also IOG_DAIKIN_BOOST_C in .env. "
+                             "Needs the Daikin authorised (daikin.py "
+                             "--auth-url); off by default. See "
+                             "daikin_boost.py")
     parser.add_argument("--heartbeat-url",
                         help="off-box watchdog, e.g. "
                              "https://host/v1/heartbeat")
@@ -1876,6 +1938,23 @@ def main() -> int:
                              zappi=zappi_client, cloud=cloud_client,
                              charge_profile_id=profile_id)
             rec.confirm_dispatch = bool(args.require_ev or args.require_zappi)
+            boost_c = args.daikin_boost
+            if boost_c is None and env_setting("IOG_DAIKIN_BOOST_C"):
+                try:
+                    boost_c = float(env_setting("IOG_DAIKIN_BOOST_C"))
+                except ValueError:
+                    log.error("IOG_DAIKIN_BOOST_C is not a number -- heat "
+                              "boost stays OFF")
+            if boost_c is not None:
+                import daikin_boost
+                try:
+                    rec.heat = daikin_boost.HeatBoost(
+                        daikin_boost.OnectaApi(load_env()), boost_c,
+                        dry_run=args.dry_run)
+                    log.info("heat boost: room setpoint %g C during "
+                             "confirmed bonus slots", boost_c)
+                except (ValueError, ConfigError) as exc:
+                    log.error("heat boost NOT enabled: %s", exc)
             if restore_client is not None:
                 rec.cloud_restore_client = restore_client
                 rec.restore_mode_via_cloud = True

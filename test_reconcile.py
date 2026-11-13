@@ -1353,6 +1353,71 @@ def main() -> int:
     finally:
         reconcile.state_path = real2
 
+    print("\nHeat boost hook: a confirmed bonus slot, whatever the battery is doing")
+
+    class FakeHeat:
+        def __init__(self, boom=False):
+            self.calls, self.boom, self.released = [], boom, 0
+        def tick(self, slot, when):
+            self.calls.append(slot)
+            if self.boom:
+                raise RuntimeError("onecta fell over")
+            return "daikin: BOOSTED to 23 C"
+        def release(self):
+            self.released += 1
+
+    bonus = slot_at(now, -5, 55, "dispatch")
+
+    plant_h = make_plant(soc_pct=40.0)
+    heat = FakeHeat()
+    rec_h = reconcile.Reconciler(client_for(plant_h), FakeOctopus([bonus]), 5.0,
+                                 95.0, bonus_only=True, zappi=FakeZappi(charging=True))
+    rec_h.confirm_dispatch = True
+    rec_h.heat = heat
+    check("battery charging on a confirmed slot", rec_h.tick(now), "STARTED charging")
+    check("heat is handed that slot", heat.calls[-1] is bonus, True)
+
+    plant_h = make_plant(soc_pct=96.0)       # battery FULL
+    heat = FakeHeat()
+    rec_h = reconcile.Reconciler(client_for(plant_h), FakeOctopus([bonus]), 5.0,
+                                 95.0, bonus_only=True, zappi=FakeZappi(charging=True))
+    rec_h.confirm_dispatch = True
+    rec_h.heat = heat
+    check("full battery: nothing to charge", rec_h.tick(now), "idle")
+    check("but the car is drawing, so the slot is real: heat gets it",
+          heat.calls[-1] is bonus, True)
+
+    plant_h = make_plant(soc_pct=96.0)
+    heat = FakeHeat()
+    rec_h = reconcile.Reconciler(client_for(plant_h), FakeOctopus([bonus]), 5.0,
+                                 95.0, bonus_only=True,
+                                 zappi=FakeZappi(charging=False, power=0.0))
+    rec_h.confirm_dispatch = True
+    rec_h.heat = heat
+    rec_h.tick(now)
+    check("full battery and the car NOT drawing: unconfirmed, no heat",
+          heat.calls[-1], None)
+
+    plant_h = make_plant(soc_pct=40.0)
+    heat = FakeHeat()
+    rec_h = reconcile.Reconciler(client_for(plant_h),
+                                 FakeOctopus([slot_at(now, -5, 55, "off-peak")]),
+                                 5.0, 95.0)
+    rec_h.heat = heat
+    rec_h.tick(now)
+    check("a guaranteed-window slot is the Daikin's own schedule: no heat",
+          heat.calls[-1], None)
+
+    plant_h = make_plant(soc_pct=40.0)
+    heat = FakeHeat(boom=True)
+    rec_h = reconcile.Reconciler(client_for(plant_h), FakeOctopus([bonus]), 5.0,
+                                 95.0, bonus_only=True, zappi=FakeZappi(charging=True))
+    rec_h.confirm_dispatch = True
+    rec_h.heat = heat
+    check("a heat failure cannot stop the battery", rec_h.tick(now), "STARTED charging")
+    rec_h.safe_release()
+    check("shutdown also puts the Daikin back", heat.released >= 1, True)
+
     print("\n" + "=" * 72)
     if failures:
         print(f"{len(failures)} FAILED:")

@@ -36,6 +36,8 @@ service-status.txt
 
 # Daikin OAuth refresh token, mode 0600
 .daikin-token.json
+.daikin-boost.json
+.daikin-boost.json.tmp
 
 # Daikin observation history and per-month consumption archive
 .daikin-history.jsonl
@@ -49,3 +51,4 @@ daikin-snapshot.log
 .day-totals.json
 .day-totals.json.tmp
 probe_instant-*.log
+statements/
