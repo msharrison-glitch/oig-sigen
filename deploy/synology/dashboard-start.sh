@@ -75,7 +75,13 @@ for p in /proc/[0-9]*; do
     fi
 done
 
-if [ -n "$running" ]; then
+# Under systemd (install-dashboard-service.sh), the unit starts the server and
+# this script must not: at boot it can run before the unit does, and a copy
+# started here would hold 8099 while systemd's failed to bind. Only the
+# Tailscale Serve step below is still this script's job.
+if systemctl is-enabled oig-dashboard >/dev/null 2>&1; then
+    log "  oig-dashboard.service owns the server -- not starting one"
+elif [ -n "$running" ]; then
     log "  already running at pid $running"
 else
     args=""

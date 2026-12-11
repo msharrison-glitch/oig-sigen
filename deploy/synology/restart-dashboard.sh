@@ -10,6 +10,21 @@
 # Belt and braces: match the cmdline AND require the process to actually be
 # the python interpreter, which a shell never is.
 cd "$(dirname "$0")" || exit 1
+
+# REFUSES ON A SYSTEMD HOST, for the reason restart-agent.sh does. The kill
+# below would match systemd's copy, Restart=always would bring it back, and it
+# would then fail to bind 8099 against the copy started below -- retrying until
+# its start limit gives up, leaving an unsupervised server. On such a host the
+# restart is simply a kill: systemd returns the dashboard by itself.
+if command -v systemctl >/dev/null 2>&1 \
+   && systemctl is-enabled oig-dashboard >/dev/null 2>&1; then
+    echo "REFUSING: systemd owns the dashboard (oig-dashboard.service, Restart=always)." >&2
+    echo "This script would leave TWO running. Restart it with either:" >&2
+    echo "    sudo systemctl restart oig-dashboard" >&2
+    echo "    kill \$(systemctl show oig-dashboard -p MainPID | cut -d= -f2)   # back within RestartSec" >&2
+    exit 1
+fi
+
 PY=/usr/local/bin/python3.9
 # 192.168.2.16 (Kitchen) is deliberately absent: it stopped answering
 # 2026-10 and, drawing almost nothing, is not worth the 6 s timeout it

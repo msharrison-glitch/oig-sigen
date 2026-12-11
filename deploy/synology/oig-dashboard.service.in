@@ -1,0 +1,28 @@
+# Template. install-dashboard-service.sh renders this into the real unit,
+# substituting @PY@, @USER@, @DIR@ and @SHELLY_ARGS@ for what it finds on THIS
+# NAS. Do not install this file directly, and do not hardcode a path back into
+# it -- the same rule as oig-sigen.service.in, for the same reason.
+[Unit]
+Description=OIG energy dashboard (read-only)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=@USER@
+WorkingDirectory=@DIR@
+# Shell wrapper only to append to dashboard.log (the `append:` directive needs
+# a newer systemd than DSM ships). exec keeps python as the main process.
+ExecStart=/bin/sh -c 'exec @PY@ -u dashboard.py --serve --bind 0.0.0.0 --port 8099 @SHELLY_ARGS@ >> dashboard.log 2>&1'
+Restart=always
+RestartSec=30
+# Give up after 5 failed starts in 10 minutes rather than appending a traceback
+# to dashboard.log forever (a syntax error, or port 8099 held by a stray copy).
+# DSM's systemd is 219: these spellings, in [Service], not the newer
+# StartLimitIntervalSec in [Unit]. Recover with:
+#   sudo systemctl reset-failed oig-dashboard && sudo systemctl start oig-dashboard
+StartLimitInterval=600
+StartLimitBurst=5
+
+[Install]
+WantedBy=multi-user.target

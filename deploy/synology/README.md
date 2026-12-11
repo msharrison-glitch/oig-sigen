@@ -252,7 +252,28 @@ which sidesteps `sudo` having no terminal over SSH. It starts the server as
 the owner, so the state files it reads stay owned by the owner. Idempotent —
 running it again when the server is already up only re-checks the tailnet.
 
-`restart-dashboard.sh` picks up new code. Run it as the **owner**, no root:
+**Preferred: run the server under systemd** with `sudo sh
+install-dashboard-service.sh` (copy `oig-dashboard.service.in` beside it). It
+renders the unit for this NAS's Python, owner and directory, stops any
+hand-started copy, and enables `oig-dashboard.service` with `Restart=always`.
+Re-run it to change the Shelly list (or set `SHELLYS=` in `dashboard.conf`).
+Once it is enabled:
+
+- **Keep the `dashboard-start.sh` Boot-up task.** It sees the unit and skips
+  starting a server, but it is still what configures Tailscale Serve.
+- **`restart-dashboard.sh` refuses**, exactly as `restart-agent.sh` does for
+  the agent: it would kill systemd's copy, start its own, and leave systemd's
+  restart failing to bind 8099. Pick up new code with
+  `kill $(systemctl show oig-dashboard -p MainPID | cut -d= -f2)` -- systemd
+  brings it back within 30 s.
+- A persistent failure (say, a syntax error) stops after 5 starts in 10
+  minutes rather than filling `dashboard.log`. After fixing it:
+  `sudo systemctl reset-failed oig-dashboard && sudo systemctl start oig-dashboard`.
+- `dashboard.log` is opened in append mode, so `rotate-log.sh` can rotate it
+  too: a second daily task running `LOG=dashboard.log sh rotate-log.sh`.
+
+Without the unit, `restart-dashboard.sh` picks up new code. Run it as the
+**owner**, no root:
 
 ```sh
 sh ~/oig-sigen/restart-dashboard.sh

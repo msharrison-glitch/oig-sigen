@@ -32,6 +32,8 @@ docs/settlement-gap.html
 # per-NAS install overrides and generated unit
 agent.conf
 .oig-sigen.service.rendered
+dashboard.conf
+.oig-dashboard.service.rendered
 service-status.txt
 
 # Daikin OAuth refresh token, mode 0600
