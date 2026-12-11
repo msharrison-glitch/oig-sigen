@@ -162,6 +162,13 @@ CONFIRM_LEAD = 300.0
 # peak-rate import.
 RELEASE_LEAD = 30.0
 
+# How long a CONFIRMED dispatch may ride out an Octopus API error on the last
+# schedule we saw, provided the car is visibly being boosted. Octopus returned
+# KT-CT-4340 "Unable to fetch planned dispatches" twice on 2026-12-11 in the
+# middle of a live dispatch, and each one made the agent hand back a slot the
+# car was drawing in. Bounded, because a long outage could hide a withdrawal.
+OUTAGE_HOLD_MAX = timedelta(minutes=30)
+
 # Rolling lease. Must stay well under control.MAX_LEASE_MINUTES, and
 # comfortably above the renewal cadence so a slow tick never lets it lapse.
 LEASE_TTL_MINUTES = 15
@@ -592,6 +599,8 @@ class Reconciler:
         # out the way this one did -- by the battery emptying to the grid.
         self._reverted_at: str | None = None
         self._slots: list[Slot] = []
+        # When Octopus last answered. Bounds _hold_through_outage.
+        self._last_octopus_ok: datetime | None = None
         self._known: set[tuple[str, str, str]] | None = None
         self.client = client
         self.octopus = octopus
@@ -678,12 +687,16 @@ class Reconciler:
             slots = self.octopus.cheap_slots(SCHEDULE_HORIZON_HOURS, now,
                                              self.bonus_only)
             self._last_source = "octopus"
+            self._last_octopus_ok = now
             self._note_changes(slots, now)
             return slots
         except (OctopusError, OSError) as exc:
             # Conservative on purpose: we keep the window we can prove and
             # drop every bonus slot we cannot.
             if self.bonus_only:
+                held = self._hold_through_outage(now, exc)
+                if held is not None:
+                    return held
                 # There is no offline fallback for bonus slots: they are
                 # knowable only from the API. Command nothing rather than
                 # guess, and let the plant's own EMS carry on.
@@ -695,6 +708,47 @@ class Reconciler:
                         "guaranteed off-peak window only", exc)
             self._last_source = "fallback"
             return fallback_slots(now, SCHEDULE_HORIZON_HOURS)
+
+    def _hold_through_outage(self, now: datetime, exc) -> list | None:
+        """Keep a confirmed, in-progress dispatch through an Octopus error.
+
+        "No schedule, no charging" is right when we are deciding whether a
+        slot is real. It is wrong for a slot already confirmed and in progress
+        while the charger shows Octopus still boosting the car: the Zappi is
+        then better evidence than an API that failed to answer. Returns the
+        last known slots to carry on with, or None to fall back as before.
+
+        Every condition must hold, and each fails towards releasing:
+        - we are holding a dispatch, and the live slot in the last good
+          schedule is one we confirmed;
+        - Octopus answered within OUTAGE_HOLD_MAX;
+        - the Zappi is reachable, in Boosting (Octopus's own command -- plain
+          Charging could be solar diversion), and drawing real power.
+        """
+        if not self._holding_dispatch or self.zappi is None:
+            return None
+        if (self._last_octopus_ok is None
+                or now - self._last_octopus_ok > OUTAGE_HOLD_MAX):
+            return None
+        live = desired_slot(self._slots, now)
+        if (live is None or "dispatch" not in live.source
+                or live.start.isoformat() not in self._confirmed):
+            return None
+        try:
+            state = self.zappi.status()
+        except (ZappiError, OSError):
+            return None
+        if not state:
+            return None
+        power = state.get("power_kw") or 0.0
+        if state.get("status") != "Boosting" or power <= 0.2:
+            return None
+        age = (now - self._last_octopus_ok).total_seconds() / 60
+        log.warning("Octopus unreachable (%s) -- but the car is boosting at "
+                    "%.2f kW in a confirmed slot, so holding on the schedule "
+                    "from %.0f min ago", exc, power, age)
+        self._last_source = "octopus (held through outage)"
+        return self._slots
 
     def read_plant(self) -> PlantState:
         enable = with_retry(self.client.read_u16, R.REMOTE_EMS_ENABLE.address)
@@ -1310,12 +1364,23 @@ class Reconciler:
         if state is None:
             log.warning("no Zappi on the account -- dispatch unconfirmed")
             return False
-        # state["charging"] now covers Boosting, which is what an Octopus
-        # dispatch actually looks like. The power check stays as insurance
-        # against status codes we have not seen yet.
-        drawing = bool(state["charging"]) or (state["power_kw"] or 0) > 0.2
+        # POWER, not status. Boosting is what an Octopus dispatch looks like,
+        # but it only means the Zappi is OFFERING charge: on 2026-12-11 it sat
+        # in Boosting at 0 kW for nine minutes while the car declined (fixed
+        # by a replug), and the battery imported ~10 kW on a dispatch the car
+        # was not completing. A dispatch only bills off-peak if the car draws.
+        #
+        # Normally Boosting reaches real power within 30-60 s (9 of 10 past
+        # confirmations at 0 kW did), so this costs one tick at the start of a
+        # slot. It applies to FIRST confirmation only: once confirmed, a car
+        # that pauses keeps the slot (see _release_for_finished_car).
+        power = state["power_kw"] or 0.0
+        drawing = power > 0.2
         log.info("Zappi: %s, %s, %.2f kW", state["status"], state["plug"],
-                 state["power_kw"] or 0.0)
+                 power)
+        if state["charging"] and not drawing:
+            log.info("Zappi is %s but the car is drawing nothing -- not yet "
+                     "proof the dispatch will complete", state["status"])
         return drawing
 
     def write_state(self, state: PlantState, action: str) -> bool:

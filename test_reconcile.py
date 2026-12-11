@@ -262,11 +262,12 @@ def main() -> int:
         def __init__(self, charging, power=7.0, finished=False):
             self.charging, self.power, self.calls = charging, power, 0
             self.finished = finished
+            self.label = "Charging"
         def status(self):
             self.calls += 1
             return {"charging": self.charging, "power_kw": self.power,
                     "finished": self.finished,
-                    "status": ("Charging" if self.charging
+                    "status": (self.label if self.charging
                                else "Complete" if self.finished else "Paused"),
                     "plug": "x"}
 
@@ -390,11 +391,81 @@ def main() -> int:
     check("so the next look is soon, not at :25",
           rec_w.sleep_seconds(now, [live]) <= reconcile.CONFIRM_POLL_INTERVAL
           + reconcile.POLL_JITTER_SECONDS + 1, True)
+    # Boosting at 0 kW is the Zappi OFFERING charge, not the car taking it.
+    # Observed 2026-12-11: nine minutes of this while the car declined, and
+    # the battery imported ~10 kW on a dispatch that was not completing.
     zap_w.charging = True
+    check("Boosting at 0 kW is not confirmation", rec_w.tick(now), "idle")
+    check("and it keeps watching", rec_w._awaiting_confirmation, True)
+    zap_w.power = 6.3
     check("car starts mid-slot -> we ride the remainder",
           rec_w.tick(now), "STARTED charging")
     check("and stop watching once committed",
           rec_w._awaiting_confirmation, False)
+
+    # ------------------------------------- Octopus errors mid-dispatch
+    # KT-CT-4340 "Unable to fetch planned dispatches" hit twice on 2026-12-11
+    # in the middle of a live dispatch, and each one handed back a slot the
+    # car was drawing in. A confirmed slot now rides it out on the last good
+    # schedule -- but only while the Zappi shows Octopus boosting the car.
+    print("\nA confirmed slot rides out an Octopus error while the car is boosted")
+
+    class FlakyOctopus(FakeOctopus):
+        down = False
+        def cheap_slots(self, hours, now, bonus_only=False):
+            if self.down:
+                raise OctopusError("KT-CT-4340 simulated")
+            return super().cheap_slots(hours, now, bonus_only)
+
+    def outage_rec():
+        plant = make_plant(soc_pct=40.0)
+        z = FakeZappi(charging=True, power=7.1)
+        z.label = "Boosting"
+        o = FlakyOctopus([live])
+        r = reconcile.Reconciler(client_for(plant), o, 5.0, 95.0,
+                                 bonus_only=True, zappi=z)
+        r.confirm_dispatch = True
+        check("  (setup) confirmed and charging", r.tick(now),
+              "STARTED charging")
+        o.down = True
+        return r, z
+
+    rec_o, zap_o = outage_rec()
+    check("Octopus error, car boosting -> keep holding",
+          rec_o.tick(now + timedelta(minutes=1)), "holding")
+
+    rec_o, zap_o = outage_rec()
+    zap_o.power = 0.0
+    check("Octopus error, car at 0 kW -> release as before",
+          rec_o.tick(now + timedelta(minutes=1)), "RELEASED")
+
+    rec_o, zap_o = outage_rec()
+    zap_o.label = "Charging"          # could be solar diversion, not Octopus
+    check("Octopus error, plain Charging (not Boosting) -> release",
+          rec_o.tick(now + timedelta(minutes=1)), "RELEASED")
+
+    rec_o, zap_o = outage_rec()
+    rec_o.zappi = DeadZappi()
+    check("Octopus error AND Zappi unreachable -> release",
+          rec_o.tick(now + timedelta(minutes=1)), "RELEASED")
+
+    rec_o, zap_o = outage_rec()
+    check("still holding within OUTAGE_HOLD_MAX",
+          rec_o.tick(now + timedelta(minutes=29)), "holding")
+    check("but not past it: a long outage could hide a withdrawal",
+          rec_o.tick(now + timedelta(minutes=31)), "RELEASED")
+
+    # An UNconfirmed slot gains nothing from this: no schedule, no charging.
+    plant_n = make_plant(soc_pct=40.0)
+    zap_n = FakeZappi(charging=True, power=7.1)
+    zap_n.label = "Boosting"
+    oct_n = FlakyOctopus([live])
+    oct_n.down = True
+    rec_n = reconcile.Reconciler(client_for(plant_n), oct_n, 5.0, 95.0,
+                                 bonus_only=True, zappi=zap_n)
+    rec_n.confirm_dispatch = True
+    check("Octopus error before any confirmation -> commands nothing",
+          rec_n.tick(now), "idle")
 
     # Unreachable Zappi must fail closed, never open.
     plant_d = make_plant(soc_pct=40.0)
