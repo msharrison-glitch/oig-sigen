@@ -323,6 +323,29 @@ the schedule can be wrong without being expensive. Thirty-minute polling costs
 It exits 0 and does nothing if `DAIKIN_CLIENT_ID` is absent from `.env`, so a
 NAS without a heat pump is unaffected.
 
+## Optional: phone alerts when the battery runs low
+
+`battery-alert.sh` runs `battery_alert.py` once. It reads the last SOC line
+in `observe.log` and pushes to your phone through [ntfy](https://ntfy.sh)
+when the battery is low (10%) or empty (0%) between 05:30 and 23:30, and no
+Octopus dispatch is live or due within 30 minutes. That is your cue to plug
+the car in: a dispatch makes the whole house off-peak. Each alert is sent
+once and re-arms after SOC climbs back past 20%. It never talks to the plant.
+
+1. Install the ntfy app on your phone and subscribe to a long random topic.
+   Put the same topic in `.env` as `NTFY_TOPIC=` (see `.env.example`).
+2. `python3 battery_alert.py --test` should reach the phone within seconds.
+3. Task Scheduler -> Create -> Scheduled Task -> User-defined script:
+   - **User: root.** The same reason as the other tasks here: on this NAS,
+     a task set to a normal user exits 126 without running at all. The
+     script hands its log and state file back to the directory's owner.
+   - Schedule: daily, every **5 minutes**, first run 00:00, last run 23:55.
+   - Command: `sh <project directory>/battery-alert.sh`
+
+Without `NTFY_TOPIC` it exits 0 and does nothing. Its own log is
+`battery-alert.log`; `python3 battery_alert.py --dry-run` shows the decision
+without sending anything.
+
 ## Stopping it again is not just `kill`
 
 With the supervisor installed the agent is a systemd unit with

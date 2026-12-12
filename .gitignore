@@ -54,3 +54,5 @@ daikin-snapshot.log
 .day-totals.json.tmp
 probe_instant-*.log
 statements/
+.battery-alert.json
+battery-alert.log
