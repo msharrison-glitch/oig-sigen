@@ -78,6 +78,53 @@ check("withdrawn dispatch does not",
                                     "19:49 -> 23:30 [dispatch]"],
                            datetime(2026, 11, 27, 20, 15)))
 
+print("charge events")
+NIGHT = """\
+2026-12-12 19:29:52 INFO    SOC 30.3%  grid -0.01 kW  ESS -2.06 kW  work=1(Sigen AI) -> idle (dispatch unconfirmed)
+2026-12-12 19:31:14 INFO    Zappi: Boosting, charging, 7.17 kW
+2026-12-12 19:31:14 INFO    DISPATCH ACTIVE: the car is drawing, so this slot is really off-peak -- proceeding
+2026-12-12 19:31:18 INFO    cloud: selected charging profile 9664 (was mode 1)
+2026-12-12 19:31:18 INFO    cheap now [dispatch]: octopus until 20:29:30 local
+2026-12-12 19:31:18 INFO    SOC 30.1%  grid +7.1 kW  ESS +0.0 kW  work=1(Sigen AI) -> STARTED charging
+2026-12-12 19:59:12 INFO    SOC 51.8%  grid +13.33 kW  ESS +10.24 kW  work=9(Custom profile) -> holding
+2026-12-12 19:59:42 INFO    cloud: restored mode 1
+2026-12-12 19:59:42 INFO    SOC 52.2%  grid +13.05 kW  ESS +10.25 kW  work=9(Custom profile) -> RELEASED
+""".splitlines()
+evs = ba.charge_events(NIGHT)
+check("start and stop found", [e["kind"] for e in evs] == ["start", "stop"])
+check("start carries SOC, car power, slot end",
+      evs[0]["soc"] == 30.3 and evs[0]["car_kw"] == 7.17 and evs[0]["until"] == "20:29")
+check("stop carries SOC after and before", evs[1]["soc"] == 52.2
+      and evs[1]["start_soc"] == 30.3 and evs[1]["start_ts"] == "2026-12-12 19:31:18")
+title, body, prio, tags = ba.charge_message(evs[0])
+check("start message", "19:31" in body and "30%" in body and "7.2 kW" in body
+      and "20:29" in body and prio == "low")
+title, body, prio, tags = ba.charge_message(evs[1])
+check("stop message", "28 min" in body and "30% -> 52%" in body and "5.2 kWh" in body)
+FAIL = ["2026-12-12 20:00:00 ERROR   cloud restore FAILED (timeout) -- the plant may still be charging."]
+fe = ba.charge_events(NIGHT[:6] + FAIL)
+check("restore failure is urgent", fe[-1]["kind"] == "failed"
+      and ba.charge_message(fe[-1])[2] == "urgent")
+TAKEN = ["2026-12-12 19:45:00 ERROR   PLANT TAKEN BACK: 30003 reads 1(Sigen AI) and the cloud agrees"]
+check("plant taken back ends a charge",
+      ba.charge_events(NIGHT[:6] + TAKEN)[-1]["kind"] == "taken")
+
+now = datetime(2026, 12, 12, 20, 3)
+todo, cur = ba.decide_charge(evs, None, now, "2026-12-12 19:59:42")
+check("first run sends nothing, cursor at end of log",
+      todo == [] and cur == "2026-12-12 19:59:42")
+todo, cur = ba.decide_charge(evs, "2026-12-12 19:30:00", now, "x")
+check("both new events sent once, cursor advanced",
+      len(todo) == 2 and cur == "2026-12-12 19:59:42")
+todo, _ = ba.decide_charge(evs, cur, now, "x")
+check("nothing repeated", todo == [])
+todo, cur = ba.decide_charge(evs, "2026-12-12 19:00:00",
+                             datetime(2026, 12, 12, 22, 0), "x")
+check("events over an hour old are skipped, not replayed",
+      todo == [] and cur == "2026-12-12 19:59:42")
+_, st, _ = d(25.0, state={"low": "x", "charge_cursor": "c"})
+check("battery re-arm keeps the charge cursor", st == {"charge_cursor": "c"})
+
 print("main, end to end")
 tmp = Path(tempfile.mkdtemp())
 ba.STATE_FILE = tmp / ".battery-alert.json"
@@ -96,7 +143,7 @@ class Clock(datetime):
 
 ba.datetime = Clock
 ba.load_env = lambda: {"NTFY_TOPIC": "t"}
-ba.send = lambda server, topic, title, body, prio, timeout=15.0: sent.append((topic, title, prio))
+ba.send = lambda server, topic, title, body, prio, timeout=15.0, tags="battery": sent.append((topic, title, prio))
 ba.save_state.__defaults__ = (ba.STATE_FILE,)
 ba.load_state.__defaults__ = (ba.STATE_FILE,)
 
@@ -107,7 +154,7 @@ check("dry run sends and writes nothing", rc == 0 and sent == [] and not ba.STAT
 rc = ba.main(["--log", str(log)])
 check("empty alert sent once", rc == 0 and len(sent) == 1 and sent[0][1].startswith("Battery empty")
       and sent[0][2] == "high")
-check("state records empty and low", set(ba.load_state()) == {"low", "empty"})
+check("state records empty and low", {"low", "empty"} <= set(ba.load_state()))
 ba.main(["--log", str(log)])
 check("second run is quiet", len(sent) == 1)
 
@@ -119,7 +166,24 @@ def boom(*a, **k):
 ba.STATE_FILE.unlink()
 ba.send = boom
 rc = ba.main(["--log", str(log)])
-check("failed send is not recorded, so it retries", rc == 1 and not ba.STATE_FILE.exists())
+check("failed send is not recorded, so it retries",
+      rc == 1 and "empty" not in ba.load_state())
+
+ba.STATE_FILE.unlink()
+ba.send = lambda server, topic, title, body, prio, timeout=15.0, tags="battery": sent.append((topic, title, prio))
+Clock.fixed = datetime(2026, 12, 12, 20, 3)
+log.write_text("\n".join(NIGHT) + "\n")
+sent.clear()
+ba.main(["--log", str(log)])
+check("enabling it does not replay the log", sent == [])
+log.write_text("\n".join(NIGHT[:6]) + "\n")
+ba.STATE_FILE.unlink()
+ba.main(["--log", str(log)])                     # cursor at 19:31:18
+log.write_text("\n".join(NIGHT) + "\n")
+ba.main(["--log", str(log)])
+check("stop sent end to end", [t for _, t, _ in sent] == ["Bonus charge ended"])
+ba.main(["--log", str(log)])
+check("and only once", len(sent) == 1)
 
 ba.load_env = lambda: {}
 check("no topic -> silent no-op", ba.main(["--log", str(log)]) == 0)
