@@ -117,7 +117,13 @@ def charge_events(lines) -> list[dict]:
                 continue
             ev = {"kind": kind, "ts": m.group(1)}
             if kind == "start":
-                ev["soc"] = _soc_near(lines, i, before=True)
+                # The tick logged WITH the start ("-> STARTED charging") is
+                # read at the moment of switching. The one before it can be
+                # minutes stale while Sigen AI exports at 11 kW: 2026-12-13
+                # reported 89% for a start at 84.5%.
+                ev["soc"] = _soc_near(lines, i, before=False)
+                if ev["soc"] is None:
+                    ev["soc"] = _soc_near(lines, i, before=True)
                 ev["car_kw"] = _last_before(lines, i, ZAPPI_KW, minutes=3)
                 ev["until"] = _until_near(lines, i)
                 last_start = ev

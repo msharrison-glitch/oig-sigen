@@ -93,9 +93,9 @@ NIGHT = """\
 evs = ba.charge_events(NIGHT)
 check("start and stop found", [e["kind"] for e in evs] == ["start", "stop"])
 check("start carries SOC, car power, slot end",
-      evs[0]["soc"] == 30.3 and evs[0]["car_kw"] == 7.17 and evs[0]["until"] == "20:29")
+      evs[0]["soc"] == 30.1 and evs[0]["car_kw"] == 7.17 and evs[0]["until"] == "20:29")
 check("stop carries SOC after and before", evs[1]["soc"] == 52.2
-      and evs[1]["start_soc"] == 30.3 and evs[1]["start_ts"] == "2026-12-12 19:31:18")
+      and evs[1]["start_soc"] == 30.1 and evs[1]["start_ts"] == "2026-12-12 19:31:18")
 title, body, prio, tags = ba.charge_message(evs[0])
 check("start message", "19:31" in body and "30%" in body and "7.2 kW" in body
       and "20:29" in body and prio == "low")
@@ -105,6 +105,11 @@ FAIL = ["2026-12-12 20:00:00 ERROR   cloud restore FAILED (timeout) -- the plant
 fe = ba.charge_events(NIGHT[:6] + FAIL)
 check("restore failure is urgent", fe[-1]["kind"] == "failed"
       and ba.charge_message(fe[-1])[2] == "urgent")
+STALE = ["2026-12-13 22:43:10 INFO    SOC 89.4%  grid -9.3 kW  ESS -11.8 kW  work=1(Sigen AI) -> idle",
+         "2026-12-13 22:48:38 INFO    cloud: selected charging profile 9664 (was mode 1)",
+         "2026-12-13 22:48:38 INFO    SOC 84.5%  grid -9.27 kW  ESS -11.83 kW  work=1(Sigen AI) -> STARTED charging"]
+check("start SOC is the reading taken as charging starts, not the stale one before",
+      ba.charge_events(STALE)[0]["soc"] == 84.5)
 TAKEN = ["2026-12-12 19:45:00 ERROR   PLANT TAKEN BACK: 30003 reads 1(Sigen AI) and the cloud agrees"]
 check("plant taken back ends a charge",
       ba.charge_events(NIGHT[:6] + TAKEN)[-1]["kind"] == "taken")
