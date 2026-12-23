@@ -197,6 +197,70 @@ def _resume_band() -> float:
 
 RESUME_BAND_PCT = _resume_band()
 
+
+def _car_cap_minutes() -> int:
+    """The car's daily off-peak allowance, in minutes. 0 turns the guard off.
+
+    Intelligent Octopus Go gives the CAR up to 6 hours of off-peak smart
+    charging per day, "measured midday to midday" (Octopus blog, 2026-05-07),
+    and an extra dispatch outside 23:30-05:30 prices the HOME off-peak only
+    "when it's within your car allowance". Past that, the half hour bills at
+    the standard rate even though Octopus is still dispatching the car. Seen
+    on this account 2026-12-23: the Zappi offers Charge Cap (currently off).
+    """
+    default = 6.0
+    try:
+        value = float(load_env().get("IOG_CAR_CAP_HOURS", "") or default)
+    except (ValueError, ConfigError):
+        value = default
+    return int(round(min(max(value, 0.0), 24.0) * 60))
+
+
+CAR_CAP_MINUTES = _car_cap_minutes()
+# Safety margin: myenergi's per-minute history trails real time by a few
+# minutes, and being a little early costs a half hour of cheap battery charge
+# where being late costs that half hour at peak.
+CAR_CAP_MARGIN_MIN = 10
+CAR_CAP_REFRESH = timedelta(minutes=5)
+# A minute counts as smart charging at >= 1 kW average from the grid boost
+# channel. Only `h<phase>b`: an Octopus dispatch records there, while a manual
+# Fast boost on 2026-12-16 recorded as `h1d` -- and Octopus does not count a
+# boost (or solar) towards the allowance either.
+CAR_MINUTE_JOULES = 60_000
+
+
+def cap_day_start(now: datetime) -> datetime:
+    """Start of the allowance day containing `now`: the latest local noon."""
+    local = now.astimezone(LOCAL_TZ)
+    noon = local.replace(hour=12, minute=0, second=0, microsecond=0)
+    if local < noon:
+        noon -= timedelta(days=1)
+    return noon.astimezone(timezone.utc)
+
+
+def car_charge_minutes(rows, start: datetime, end: datetime) -> int:
+    """Minutes in [start, end) in which the car took smart charge.
+
+    `rows` are myenergi cgi-jday per-minute records, which are in UTC and
+    omit zero fields (no `hr` means hour 0). Pure: no I/O.
+    """
+    count = 0
+    for row in rows:
+        try:
+            stamp = datetime(int(row["yr"]), int(row["mon"]), int(row["dom"]),
+                             int(row.get("hr", 0)), int(row.get("min", 0)),
+                             tzinfo=timezone.utc)
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not start <= stamp < end:
+            continue
+        boost = sum(v for k, v in row.items()
+                    if len(k) == 3 and k[0] == "h" and k[1].isdigit()
+                    and k[2] == "b" and isinstance(v, (int, float)))
+        if boost >= CAR_MINUTE_JOULES:
+            count += 1
+    return count
+
 def _configured_restore() -> tuple[int, int] | None:
     """The owner's declared operational mode, or None if they did not say.
 
@@ -622,6 +686,9 @@ class Reconciler:
         # is genuinely live.
         self._car_finished_at: datetime | None = None
         self._finish_announced = False
+        # (fetched_at, minutes used at that moment) for the car allowance.
+        self._car_used: tuple[datetime, int] | None = None
+        self._car_cap_said: str | None = None
         # Optional: warm the house during a confirmed bonus slot. See
         # daikin_boost.py. None means off, and nothing below touches it.
         self.heat = None
@@ -1162,6 +1229,11 @@ class Reconciler:
                     # leaves most of the slot worth having.
                     self._awaiting_confirmation = True
 
+        if target is not None and "dispatch" in target.source \
+                and not self._car_allowance_left(now):
+            target = None
+            reason = " (car allowance used)"
+
         if target is not None and target.start.isoformat() in self._stood_down:
             # Already lost this one to the owner. Re-acquiring would be
             # exactly the fight _stand_down refuses to have.
@@ -1217,7 +1289,8 @@ class Reconciler:
                 if target is not None:
                     slot = target        # confirmed, car still going
                 elif reason == " (battery at target)" and \
-                        self._slot_confirmed(live, state):
+                        self._slot_confirmed(live, state) and \
+                        self._car_allowance_left(now):
                     slot = live          # the battery is full; the house is not
             result = self.heat.tick(slot, now)
             if result != "idle":
@@ -1346,6 +1419,71 @@ class Reconciler:
                      self._car_finished_at.astimezone(LOCAL_TZ)
                      .strftime("%H:%M"))
         return True
+
+    def _car_allowance_left(self, now: datetime) -> bool:
+        """Would the half hour we are charging in still bill off-peak?
+
+        False once the car's smart-charging minutes since midday, plus the
+        rest of this half hour (assuming it charges throughout) and a margin,
+        pass CAR_CAP_MINUTES. Counted from the Zappi's own per-minute history,
+        cached for CAR_CAP_REFRESH and extrapolated in between as if the car
+        were charging the whole time.
+
+        Fails OPEN, unlike confirmation, but only with no count at all for
+        this allowance day: if the history cannot be read we keep today's
+        behaviour. The allowance is rarely reached on an
+        evening (the count restarts at noon), and failing closed would hand
+        back real cheap slots on every myenergi hiccup.
+        """
+        if not CAR_CAP_MINUTES or self.zappi is None \
+                or not hasattr(self.zappi, "_get"):
+            return True
+        if self._car_used is None or \
+                now - self._car_used[0] >= CAR_CAP_REFRESH:
+            used = self._fetch_car_minutes(now)
+            if used is not None:
+                self._car_used = (now, used)
+            elif self._car_used is None or \
+                    cap_day_start(self._car_used[0]) != cap_day_start(now):
+                return True       # never had a count for this day: fail open
+            # else: one failed refresh must not throw away a good count --
+            # after a refusal that would flip straight back to charging at
+            # peak. Keep extrapolating from it, and retry next tick.
+        fetched_at, used_then = self._car_used
+        used = used_then + (now - fetched_at).total_seconds() / 60
+        # The half hour we are deciding for: RELEASE_LEAD ahead, so a release
+        # for the NEXT half hour lands before its boundary, not 30 s into it.
+        ends = next_half_hour(now + timedelta(seconds=RELEASE_LEAD))
+        projected = used + (ends - now).total_seconds() / 60 \
+            + CAR_CAP_MARGIN_MIN
+        if projected <= CAR_CAP_MINUTES:
+            return True
+        key = ends.isoformat()
+        if self._car_cap_said != key:
+            self._car_cap_said = key
+            log.warning("car allowance: %.0f min of smart charging since noon "
+                        "(cap %d), so the half hour to %s would bill at PEAK "
+                        "-- not charging the battery in it", used,
+                        CAR_CAP_MINUTES,
+                        ends.astimezone(LOCAL_TZ).strftime("%H:%M"))
+        return False
+
+    def _fetch_car_minutes(self, now: datetime) -> int | None:
+        start = cap_day_start(now)
+        rows = []
+        day = start.date()
+        try:
+            while day <= now.date():
+                raw = self.zappi._get(f"/cgi-jday-Z{self.zappi.serial}-"
+                                      f"{day.year}-{day.month}-{day.day}")
+                rows.extend(raw[next(iter(raw))] if raw else [])
+                day += timedelta(days=1)
+        except (ZappiError, OSError, ValueError, KeyError, StopIteration,
+                TypeError) as exc:
+            log.warning("car allowance: cannot read the Zappi history (%s) "
+                        "-- not limiting", exc)
+            return None
+        return car_charge_minutes(rows, start, now)
 
     def _zappi_drawing(self) -> bool:
         """Is the car actually taking charge right now?

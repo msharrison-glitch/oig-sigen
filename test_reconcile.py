@@ -1489,6 +1489,106 @@ def main() -> int:
     rec_h.safe_release()
     check("shutdown also puts the Daikin back", heat.released >= 1, True)
 
+    print("\nThe car's 6-hour allowance: past it, a bonus slot bills at peak")
+    utc = timezone.utc
+
+    def minutes_rows(start, count, joules=420_000, key="h1b"):
+        """Per-minute cgi-jday rows from `start` (UTC), zero fields omitted."""
+        rows = []
+        for i in range(count):
+            t = start + timedelta(minutes=i)
+            row = {"yr": t.year, "mon": t.month, "dom": t.day, key: joules}
+            if t.hour:
+                row["hr"] = t.hour
+            if t.minute:
+                row["min"] = t.minute
+            rows.append(row)
+        return rows
+
+    eve = datetime(2026, 1, 15, 21, 0, tzinfo=utc)       # GMT: local = UTC
+    check("allowance day starts at noon",
+          reconcile.cap_day_start(eve), datetime(2026, 1, 15, 12, 0, tzinfo=utc))
+    check("before noon it is yesterday's noon",
+          reconcile.cap_day_start(datetime(2026, 1, 16, 7, 0, tzinfo=utc)),
+          datetime(2026, 1, 15, 12, 0, tzinfo=utc))
+    check("noon in summer is 11:00 UTC",
+          reconcile.cap_day_start(datetime(2026, 7, 1, 20, 0, tzinfo=utc)),
+          datetime(2026, 7, 1, 11, 0, tzinfo=utc))
+    rows = (minutes_rows(datetime(2026, 1, 15, 11, 30, tzinfo=utc), 90)  # 30 before noon
+            + minutes_rows(datetime(2026, 1, 15, 14, 0, tzinfo=utc), 10, joules=30_000)
+            + minutes_rows(datetime(2026, 1, 15, 15, 0, tzinfo=utc), 10, key="h1d")
+            + [{"yr": 2026, "mon": 1, "dom": 15}])            # midnight, no hr/min
+    check("counts boost minutes since noon only; trickle, diverted and "
+          "midnight-zero rows ignored",
+          reconcile.car_charge_minutes(rows, reconcile.cap_day_start(eve), eve), 60)
+    check("a junk row is skipped, not fatal",
+          reconcile.car_charge_minutes([{"h1b": 9e9}], eve - timedelta(hours=9), eve), 0)
+
+    class HistoryZappi(FakeZappi):
+        serial = "123"
+
+        def __init__(self, rows, broken=False):
+            super().__init__(charging=True)
+            self.rows, self.broken, self.gets = rows, broken, []
+
+        def _get(self, path):
+            self.gets.append(path)
+            if self.broken:
+                raise reconcile.ZappiError("down")
+            return {"U123": [r for r in self.rows
+                             if path.endswith(f"-{r['yr']}-{r['mon']}-{r['dom']}")]}
+
+    cap = reconcile.CAR_CAP_MINUTES
+    reconcile.CAR_CAP_MINUTES = 360
+    try:
+        bonus = slot_at(eve, -10, 50, "dispatch")
+
+        def run(used_min, broken=False, at=eve, extra=0):
+            """`used_min` of charging ending at 21:00, then `extra` more."""
+            plant = make_plant(soc_pct=40.0)
+            zap = HistoryZappi(minutes_rows(eve - timedelta(minutes=used_min),
+                                            used_min + extra), broken)
+            rec = reconcile.Reconciler(client_for(plant), FakeOctopus([bonus]), 5.0,
+                                       95.0, bonus_only=True, zappi=zap)
+            rec.confirm_dispatch = True
+            return rec, zap, rec.tick(at)
+
+        rec, zap, act = run(120)
+        check("2 h used: the slot is cheap, charge", act, "STARTED charging")
+        check("history read for today only", zap.gets, ["/cgi-jday-Z123-2026-1-15"])
+        _, _, act = run(330)
+        check("5.5 h used + this half hour + margin > 6 h: do not charge",
+              act, "idle")
+        _, _, act = run(319)
+        check("319 min + 30 + 10 = 359: still inside, charge", act, "STARTED charging")
+        _, _, act = run(330, broken=True)
+        check("history unreadable: fail OPEN, behave as before", act,
+              "STARTED charging")
+
+        rec, zap, act = run(300, extra=40)     # and the car keeps going
+        check("300 min used at 21:00: charge", act, "STARTED charging")
+        later = eve + timedelta(minutes=2)
+        rec.tick(later)
+        check("cached: no new history read within 5 minutes", len(zap.gets), 1)
+        # At 21:29:45 the decision is for 21:30-22:00: 329 used + 30 + 10 > 360.
+        act = rec.tick(eve + timedelta(minutes=29, seconds=45))
+        check("the next half hour would cross the cap: released before it",
+              act, "RELEASED")
+
+        rec, zap, act = run(330)
+        check("refused at 21:00", act, "idle")
+        zap.broken = True
+        act = rec.tick(eve + timedelta(minutes=6))
+        check("a failed refresh keeps the last good count: still refused",
+              act, "idle")
+        check("and it did try again", len(zap.gets) >= 2, True)
+
+        reconcile.CAR_CAP_MINUTES = 0
+        _, _, act = run(600)
+        check("IOG_CAR_CAP_HOURS=0 turns the guard off", act, "STARTED charging")
+    finally:
+        reconcile.CAR_CAP_MINUTES = cap
+
     print("\n" + "=" * 72)
     if failures:
         print(f"{len(failures)} FAILED:")
