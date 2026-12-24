@@ -332,8 +332,28 @@ def main() -> int:
     mid = dict(daikin.consumption_daily(wk, wednesday)["daily"])
     check("midweek puts today at index 9, not 13",
           mid["2026-09-09"], 2)
-    check("and the future days of this week are still included",
-          mid["2026-09-13"], 9)
+    check("but the days still to come this week are not filed",
+          [d for d in mid if d > "2026-09-09"], [])
+
+    # The real payload of 2026-12-24 (a Thursday), hot water: w[9] = 9 for
+    # Wednesday, w[10] = 1 for today, and the 2-hour slots agree.
+    real = {"consumptionData": {"value": {"electrical": {"unit": "kWh",
+        "heating": {"w": [9, 1, 2, 6, 4, 5, 3, 7, 5, 9, 1, None, None, None],
+                    "d": [0, 1, 2, 0, 0, 0, 0, 0, 0, 0, 6, 0,
+                          0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, None]}}}}}
+    thursday = _dt.date(2026, 12, 24)
+    ok = dict(daikin.consumption_daily(real, thursday)["daily"])
+    check("a payload whose 2-hour slots agree is filed",
+          (ok["2026-12-23"], ok["2026-12-24"]), (9, 1))
+    # Monday just after midnight, Daikin not yet rolled over: "w" is still
+    # last week's layout, and its index 7 (a Monday a week ago, 7 kWh) does
+    # not match the 2-hour slots for today.
+    stale = {"consumptionData": {"value": {"electrical": {"unit": "kWh",
+        "heating": {"w": [5, 2, 6, 4, 5, 3, 7, 7, 6, 9, 1, 4, 5, 3],
+                    "d": [0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 1,
+                          0] + [None] * 11}}}}}
+    check("a payload that has not rolled over to the new week files nothing",
+          daikin.consumption_daily(stale, _dt.date(2026, 12, 28)), {})
 
     # Null buckets are days that have not happened; they must not become 0.
     sparse = {"consumptionData": {"value": {"electrical": {
