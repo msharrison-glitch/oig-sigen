@@ -329,40 +329,53 @@ def main() -> int:
 
     # A Wednesday must land today at index 7 + 2, not at the end.
     wednesday = _dt.date(2026, 9, 9)
-    mid = dict(daikin.consumption_daily(wk, wednesday)["daily"])
+    wk_mid = {"consumptionData": {"value": {"electrical": {"unit": "kWh",
+        "heating": {"w": [2, 3, 1, 1, 3, 2, 3, 2, 2, 2, None, None, None, None]}}}}}
+    mid = dict(daikin.consumption_daily(wk_mid, wednesday)["daily"])
     check("midweek puts today at index 9, not 13",
           mid["2026-09-09"], 2)
     check("but the days still to come this week are not filed",
           [d for d in mid if d > "2026-09-09"], [])
 
     # The real payload of 2026-12-24 (a Thursday), hot water: w[9] = 9 for
-    # Wednesday, w[10] = 1 for today, and the 2-hour slots agree.
-    real = {"consumptionData": {"value": {"electrical": {"unit": "kWh",
-        "heating": {"w": [9, 1, 2, 6, 4, 5, 3, 7, 5, 9, 1, None, None, None],
-                    "d": [0, 1, 2, 0, 0, 0, 0, 0, 0, 0, 6, 0,
-                          0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, None]}}}}}
+    # Wednesday, w[10] = 1 for today, the rest of the week null.
+    def wk_of(w):
+        return {"consumptionData": {"value": {"electrical": {"unit": "kWh",
+                "heating": {"w": w}}}}}
     thursday = _dt.date(2026, 12, 24)
-    ok = dict(daikin.consumption_daily(real, thursday)["daily"])
-    check("a payload whose 2-hour slots agree is filed",
+    ok = dict(daikin.consumption_daily(
+        wk_of([9, 1, 2, 6, 4, 5, 3, 7, 5, 9, 1, None, None, None]),
+        thursday)["daily"])
+    check("a payload whose last filled day is today is filed",
           (ok["2026-12-23"], ok["2026-12-24"]), (9, 1))
-    # Monday just after midnight, Daikin not yet rolled over: "w" is still
-    # last week's layout, and its index 7 (a Monday a week ago, 7 kWh) does
-    # not match the 2-hour slots for today.
-    stale = {"consumptionData": {"value": {"electrical": {"unit": "kWh",
-        "heating": {"w": [5, 2, 6, 4, 5, 3, 7, 7, 6, 9, 1, 4, 5, 3],
-                    "d": [0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 1,
-                          0] + [None] * 11}}}}}
-    check("a payload that has not rolled over to the new week files nothing",
-          daikin.consumption_daily(stale, _dt.date(2026, 12, 28)), {})
+    # Monday just after midnight, Daikin not rolled over: still last week's
+    # layout, all fourteen filled, so its today is Sunday (13), ours is 7.
+    stale = wk_of([5, 2, 6, 4, 5, 3, 7, 7, 6, 9, 1, 4, 5, 3])
+    got = daikin.consumption_daily(stale, _dt.date(2026, 12, 28))
+    check("a week not rolled over files nothing",
+          ("daily" in got, "rejected" in got), (False, True))
+    # Rolled over, but today's slot not written yet: skip, do not guess.
+    early = wk_of([5, 2, 6, 4, 5, 3, 7] + [None] * 7)
+    check("a Monday whose own slot is still empty files nothing",
+          "rejected" in daikin.consumption_daily(early, _dt.date(2026, 12, 28)),
+          True)
+    # A heavy heating day is filed whatever its size: no rounding check.
+    heavy = wk_of([20, 25, 22, 28, 30, 27, 26, 29, 31, None, None, None,
+                   None, None])
+    big = dict(daikin.consumption_daily(heavy, _dt.date(2026, 12, 22))["daily"])
+    check("a heavy winter day is filed, not refused", big["2026-12-22"], 31)
+    check("a Sunday, every bucket filled, is filed",
+          "2026-09-13" in dict(daikin.consumption_daily(wk, sunday)["daily"]),
+          True)
 
     # Null buckets are days that have not happened; they must not become 0.
     sparse = {"consumptionData": {"value": {"electrical": {
         "unit": "kWh",
         "heating": {"w": [1, 1, 1, 1, 1, 1, 1, 1, None, None, None, None, None, None]},
     }}}}
-    thin = dict(daikin.consumption_daily(sparse, _dt.date(2026, 9, 8))["daily"])
+    thin = dict(daikin.consumption_daily(sparse, _dt.date(2026, 9, 7))["daily"])
     check("a null day is dropped, not recorded as zero",
-          "2026-09-09" in thin, False)
+          "2026-09-08" in thin, False)
     check("and the days that did happen survive", len(thin), 8)
 
     check("a payload with no w buckets returns empty, not a crash",

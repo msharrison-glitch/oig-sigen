@@ -425,11 +425,10 @@ def consumption_daily(point: dict, today: "datetime.date" = None) -> dict:
     unit = electrical.get("unit") if isinstance(
         electrical.get("unit"), str) else None
 
-    buckets = hours = None
+    buckets = None
     for _mode, series in electrical.items():
         if isinstance(series, dict) and isinstance(series.get("w"), list):
             buckets = series["w"]
-            hours = series.get("d")
             break
     if not buckets or len(buckets) < 14:
         return {}
@@ -441,19 +440,16 @@ def consumption_daily(point: dict, today: "datetime.date" = None) -> dict:
     # local midnight on Monday. In that gap every bucket was filed a week
     # late -- last Friday-Sunday turned up as the coming Friday-Sunday, and
     # past days were overwritten with the week before's until a later poll
-    # corrected them. So the mapping is checked against the 2-hour "d"
-    # buckets (0-11 yesterday, 12-23 today) before anything is trusted: today
-    # and yesterday must each agree with their own 2-hour sums, to within 1
-    # kWh of rounding. A mismatch files nothing this poll; the next one will.
-    if isinstance(hours, list) and len(hours) >= 24:
-        for w_index, part in ((today_index, hours[12:24]),
-                              (today_index - 1, hours[0:12])):
-            daily = buckets[w_index]
-            slots = [v for v in part if isinstance(v, (int, float))]
-            if daily is None or not slots:
-                continue
-            if abs(daily - sum(slots)) > 1:
-                return {}
+    # corrected them. Daikin leaves the days still to come as null, so the
+    # last non-null bucket IS Daikin's own idea of today. If that is not our
+    # today, the layout is not the one the mapping assumes and nothing is
+    # filed this poll. No rounding is involved, unlike a check against the
+    # 2-hour "d" sums, which could refuse every poll on a heavy heating day.
+    filled = [i for i, v in enumerate(buckets[:14]) if v is not None]
+    if not filled or filled[-1] != today_index:
+        return {"rejected": f"Daikin's today is bucket "
+                            f"{filled[-1] if filled else None}, ours is "
+                            f"{today_index}; week not rolled over yet?"}
 
     out = []
     for index, value in enumerate(buckets[:14]):
@@ -491,6 +487,9 @@ def merge_daily(payload: list, today=None) -> tuple:
         if kind not in ("climateControl", "domesticHotWaterTank"):
             continue
         used = consumption_daily(point, today)
+        if used.get("rejected"):
+            print(f"daily:       {kind} not filed this poll: {used['rejected']}")
+            continue
         if not used:
             continue
         unit = used.get("unit") or "kWh"
