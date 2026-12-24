@@ -1142,12 +1142,16 @@ def bar(value, peak, tone) -> str:
 
 
 def metered_circuits(shellys) -> float:
-    """Live watts across the WHOLE-CIRCUIT meters only, in kW.
+    """Live watts across every Shelly we read -- Pro 3EM circuits and plugs
+    -- in kW.
 
-    Deliberately not every Shelly: the plugs measure single appliances that
-    sit downstream of a circuit the Pro 3EM already meters, so adding them
-    would count the same watts twice. This is a floor on house load -- what
-    we can see -- never a total.
+    CORRECTED 2026-12-24: this used to count the Pro 3EM channels only, on the
+    belief that the plugs sat downstream of a circuit it meters and would
+    count twice. They do not: the Pro 3EM meters Hob & oven and the two
+    air-con circuits, and the plugs (fridge, air fryer, washer, kitchen) are
+    on none of those. If a plug is ever placed on a metered circuit this
+    double counts, so keep the two sets apart. A floor on house load, never a
+    total.
     """
     total = 0.0
     seen = False
@@ -1155,7 +1159,7 @@ def metered_circuits(shellys) -> float:
         if device.get("error"):
             continue
         for channel in device.get("channels") or []:
-            if channel["kind"] == "meter" and channel.get("watts") is not None:
+            if channel.get("watts") is not None:
                 total += channel["watts"]
                 seen = True
     return total / 1000.0 if seen else None
@@ -1803,8 +1807,8 @@ def heating_cooling_block(hp, live, today_circuits, daikin, hvac) -> str:
 def unaccounted(sigen, shellys, rep) -> tuple:
     """House consumption no meter of ours explains: (kW now, kWh today).
 
-    The Sigen's house figure minus the WHOLE-CIRCUIT meters (the Pro 3EM
-    channels; plugs sit downstream of those and would count twice), minus the
+    The Sigen's house figure minus EVERY metered circuit -- the Pro 3EM
+    channels and the plugs (see metered_circuits for why both) -- minus the
     heat pump for the day. It is a residual and carries everything unmetered
     -- lights, sockets, standby -- AND the inverter's conversion losses,
     because the Sigen's load figure is itself derived. The car is outside the
@@ -1818,8 +1822,8 @@ def unaccounted(sigen, shellys, rep) -> tuple:
     today = None
     if rep:
         house = (rep.get("sigen") or {}).get("TO_LOAD")
-        meters = [v for (_h, ch), v in (rep.get("plugs") or {}).items()
-                  if str(ch).startswith("em") and isinstance(v, (int, float))]
+        meters = [v for v in (rep.get("plugs") or {}).values()
+                  if isinstance(v, (int, float))]
         d = rep.get("daikin") or {}
         heat = [d.get(k) for k in ("climateControl", "domesticHotWaterTank")]
         if (isinstance(house, (int, float)) and meters and not d.get("error")
@@ -1856,8 +1860,8 @@ def report_unaccounted(rep: dict) -> tuple:
 def unaccounted_row(sigen, shellys, rep) -> str:
     now, today = unaccounted(sigen, shellys, rep)
     return (f'<div class="circuit ctotal"><div class="cname">Unaccounted'
-            f'<span class="cnote">house total minus meters; now includes the '
-            f'heat pump</span></div><div class="cbar"></div>'
+            f'<span class="cnote">house total minus all circuits and heating '
+            f'&amp; cooling; now still includes the heat pump</span></div><div class="cbar"></div>'
             f'<div class="cval">{watts(now * 1000 if now is not None else None)}'
             f'</div><div class="ckwh">{kwh(today)} kWh</div></div>')
 
@@ -3341,7 +3345,8 @@ def render_report(rep: dict) -> bytes:
     left, why = report_unaccounted(rep)
     circuits.append(
         f'<tr class="total"><td class="label"><b>Unaccounted</b><br><span class="note">'
-        f'house total minus meters and heat pump; includes conversion losses'
+        f'house total minus all circuits above and heating &amp; cooling; '
+        f'includes conversion losses'
         f'{" &mdash; " + escape(why) if why else ""}</span></td>'
         f'<td class="value">{kwh(left)} kWh</td></tr>')
     since = rep.get("recording_since")

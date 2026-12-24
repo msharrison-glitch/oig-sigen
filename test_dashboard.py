@@ -515,19 +515,22 @@ def main() -> int:
             {"id": "em1:0", "kind": "meter", "watts": -5.6},
             {"id": "em1:1", "kind": "meter", "watts": 14.8},
             {"id": "em1:2", "kind": "meter", "watts": 300.0}]},
-        # A PLUG, which sits downstream of a circuit the 3EM already meters.
-        # Counting it would count the same watts twice.
+        # A PLUG. Counted too since 2026-12-24: the plugs here are on none
+        # of the circuits the 3EM meters, so nothing is counted twice.
         {"host": "plug", "channels": [
             {"id": "switch:0", "kind": "switch", "watts": 1771.7}]},
         {"host": "dead", "error": "URLError", "channels": []},
     ]
-    check("only whole-circuit meters are summed",
-          round(dashboard.metered_circuits(circuits), 4), 0.3092)
+    check("circuit meters and plugs are both summed",
+          round(dashboard.metered_circuits(circuits), 4), 2.0809)
     check("a dead device does not zero the total",
           dashboard.metered_circuits(circuits) > 0, True)
-    check("no meters at all gives no figure, not a false zero",
+    check("a plug alone still counts",
           dashboard.metered_circuits([{"host": "p", "channels": [
-              {"id": "switch:0", "kind": "switch", "watts": 40.0}]}]), None)
+              {"id": "switch:0", "kind": "switch", "watts": 40.0}]}]), 0.04)
+    check("channels with no reading give no figure, not a false zero",
+          dashboard.metered_circuits([{"host": "p", "channels": [
+              {"id": "switch:0", "kind": "switch", "watts": None}]}]), None)
     check("and no devices at all is None too",
           dashboard.metered_circuits([]), None)
 
@@ -537,7 +540,7 @@ def main() -> int:
     check("the derived figure is still the headline", "1.17 kW" in house_row,
           True)
     check("with the metered figure beside it",
-          "(0.31 kW metered)" in house_row, True)
+          "(2.08 kW metered)" in house_row, True)
     check("and nothing is claimed when no meter answers",
           "metered)" in dashboard.flow_rows(
               {"solar": 0.1, "load": 1.17, "battery": 10.2, "grid": -11.4},
@@ -1790,10 +1793,10 @@ def main() -> int:
     check("circuits show now and today", "40 W" in circ and "0.30 kWh" in circ,
           True)
     now, today_u = dashboard.unaccounted({"load": 1.2}, shellys, day_rep)
-    check("unaccounted now = house - circuit meters (plugs not subtracted)",
-          round(now, 3), 0.7)
+    check("unaccounted now = house - every circuit, plugs included",
+          round(now, 3), 0.66)
     check("unaccounted today also takes off the heat pump",
-          round(today_u, 3), 10.0 - 1.6 - 3.0)
+          round(today_u, 3), round(10.0 - 1.6 - 0.3 - 3.0, 3))
     check("no Sigen, no unaccounted figure",
           dashboard.unaccounted({"error": "x"}, shellys, None), (None, None))
     page = dashboard.render({"at": dt.datetime(2026, 12, 24, 11, 0),
@@ -1835,8 +1838,7 @@ def main() -> int:
                      if n in ac_names)
         check("with a total of heat pump + air-con",
               f"{14.0 + 7.0 + ac_sum:.2f} kWh" in hc_part, True)
-        meters = sum(v for (h, ch), v in week["plugs"].items()
-                     if str(ch).startswith("em"))
+        meters = sum(week["plugs"].values())
         check("Unaccounted closes the circuit list for the period",
               "Unaccounted" in circ_part
               and f"{70.0 - meters - 21.0:.2f} kWh" in circ_part, True)
