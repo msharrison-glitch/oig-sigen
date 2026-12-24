@@ -1804,21 +1804,60 @@ def heating_cooling_block(hp, live, today_circuits, daikin, hvac) -> str:
     return "".join(rows)
 
 
+# Battery conversion losses, ESTIMATED from the round trip measured 12-20 Sep
+# 2026 (see CLAUDE.md "Where the losses are"): ~81% grid-AC in to grid-AC out,
+# of which ~93% is the battery itself (register 30037). The Sigen's battery
+# totals are battery-side -- checked 2026-12-24: 23 Dec charged 55.20 and
+# discharged 34.73, net 20.47 kWh, against SOC 1.9% -> 87.9% = 20.8 kWh -- so
+# the battery's own loss shows up as SOC, and only the converter's share lands
+# in the derived house figure. That share is split evenly between charging
+# and discharging: sqrt(0.81 / 0.93) = ~93.3% each way. A CT clamp on the
+# Sigen's AC feed would replace all of this with a measurement.
+AC_ROUND_TRIP = 0.81
+BATTERY_ROUND_TRIP = 0.93
+CONVERTER_EFFICIENCY = (AC_ROUND_TRIP / BATTERY_ROUND_TRIP) ** 0.5
+
+
+def conversion_loss(into_battery, out_of_battery) -> float:
+    """Converter loss for energy (or power) moved into and out of the battery,
+    both measured on the battery side: charging draws more AC than reaches the
+    battery, discharging delivers less AC than left it."""
+    e = CONVERTER_EFFICIENCY
+    return into_battery * (1 / e - 1) + out_of_battery * (1 - e)
+
+
+def battery_losses(sigen, rep) -> tuple:
+    """(kW now, kWh today) of estimated conversion loss; None where the
+    battery figure is missing."""
+    now = None
+    b = (sigen or {}).get("battery")
+    if isinstance(b, (int, float)):
+        now = conversion_loss(max(b, 0.0), max(-b, 0.0))
+    today = None
+    s = (rep or {}).get("sigen") or {}
+    into, out = s.get("TO_BATTERY"), s.get("FROM_BATTERY")
+    if (not s.get("error") and isinstance(into, (int, float))
+            and isinstance(out, (int, float))):
+        today = conversion_loss(float(into), float(out))
+    return now, today
+
+
 def unaccounted(sigen, shellys, rep) -> tuple:
     """House consumption no meter of ours explains: (kW now, kWh today).
 
     The Sigen's house figure minus EVERY metered circuit -- the Pro 3EM
     channels and the plugs (see metered_circuits for why both) -- minus the
-    heat pump for the day. It is a residual and carries everything unmetered
-    -- lights, sockets, standby -- AND the inverter's conversion losses,
-    because the Sigen's load figure is itself derived. The car is outside the
+    heat pump for the day, minus the ESTIMATED battery conversion losses
+    (battery_losses), which the derived house figure otherwise contains. What
+    is left is everything unmetered: lights, sockets, standby. The car is outside the
     plant CT and was never in it. Now cannot take the heat pump off: it has no
     live power reading, so the live figure still includes it."""
     now = None
     load = (sigen or {}).get("load")
     metered = metered_circuits(shellys)
+    loss_now, loss_today = battery_losses(sigen, rep)
     if isinstance(load, (int, float)) and metered is not None:
-        now = load - metered
+        now = load - metered - (loss_now or 0.0)
     today = None
     if rep:
         house = (rep.get("sigen") or {}).get("TO_LOAD")
@@ -1828,7 +1867,7 @@ def unaccounted(sigen, shellys, rep) -> tuple:
         heat = [d.get(k) for k in ("climateControl", "domesticHotWaterTank")]
         if (isinstance(house, (int, float)) and meters and not d.get("error")
                 and all(isinstance(h, (int, float)) for h in heat)):
-            today = float(house) - sum(meters) - sum(heat)
+            today = float(house) - sum(meters) - sum(heat) - (loss_today or 0.0)
     return now, today
 
 
@@ -1859,9 +1898,15 @@ def report_unaccounted(rep: dict) -> tuple:
 
 def unaccounted_row(sigen, shellys, rep) -> str:
     now, today = unaccounted(sigen, shellys, rep)
-    return (f'<div class="circuit ctotal"><div class="cname">Unaccounted'
-            f'<span class="cnote">house total minus all circuits and heating '
-            f'&amp; cooling; now still includes the heat pump</span></div><div class="cbar"></div>'
+    loss_now, loss_today = battery_losses(sigen, rep)
+    losses = (f'<div class="circuit"><div class="cname">Battery conversion losses'
+              f'<span class="cnote">estimate: {AC_ROUND_TRIP:.0%} measured round '
+              f'trip</span></div><div class="cbar"></div>'
+              f'<div class="cval">{watts(loss_now * 1000 if loss_now is not None else None)}'
+              f'</div><div class="ckwh">{kwh(loss_today)} kWh</div></div>')
+    return losses + (f'<div class="circuit ctotal"><div class="cname">Unaccounted'
+            f'<span class="cnote">house total minus all circuits, heating '
+            f'&amp; cooling and losses; now still includes the heat pump</span></div><div class="cbar"></div>'
             f'<div class="cval">{watts(now * 1000 if now is not None else None)}'
             f'</div><div class="ckwh">{kwh(today)} kWh</div></div>')
 
@@ -3342,11 +3387,16 @@ def render_report(rep: dict) -> bytes:
                 for name, value in sorted(named.items(),
                                           key=lambda r: (r[0].lower(), r[0]))
                 if name not in hvac]
+    loss = battery_losses(None, rep)[1]
+    circuits.append(
+        f'<tr><td class="label est">Battery conversion losses<br><span class="note">'
+        f'estimate: {AC_ROUND_TRIP:.0%} measured round trip</span></td>'
+        f'<td class="value">{kwh(loss)} kWh</td></tr>')
     left, why = report_unaccounted(rep)
     circuits.append(
         f'<tr class="total"><td class="label"><b>Unaccounted</b><br><span class="note">'
-        f'house total minus all circuits above and heating &amp; cooling; '
-        f'includes conversion losses'
+        f'house total minus all circuits above, heating &amp; cooling and '
+        f'battery losses'
         f'{" &mdash; " + escape(why) if why else ""}</span></td>'
         f'<td class="value">{kwh(left)} kWh</td></tr>')
     since = rep.get("recording_since")

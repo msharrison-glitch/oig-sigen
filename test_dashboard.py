@@ -1799,6 +1799,24 @@ def main() -> int:
           round(today_u, 3), round(10.0 - 1.6 - 0.3 - 3.0, 3))
     check("no Sigen, no unaccounted figure",
           dashboard.unaccounted({"error": "x"}, shellys, None), (None, None))
+    e = dashboard.CONVERTER_EFFICIENCY
+    check("converter efficiency is sqrt(0.81 / 0.93), ~93.3% each way",
+          round(e, 4), 0.9333)
+    check("23 Dec: 55.20 in, 34.73 out -> ~6.27 kWh of conversion loss",
+          round(dashboard.conversion_loss(55.20, 34.73), 2), 6.27)
+    lrep = dict(day_rep, sigen=dict(day_rep["sigen"], TO_BATTERY=20.0,
+                                    FROM_BATTERY=10.0))
+    loss_now, loss_day = dashboard.battery_losses({"battery": -3.0}, lrep)
+    check("discharging 3 kW loses (1 - e) x 3 now", round(loss_now, 4),
+          round(3.0 * (1 - e), 4))
+    check("charging 3 kW loses (1/e - 1) x 3 now",
+          round(dashboard.battery_losses({"battery": 3.0}, None)[0], 4),
+          round(3.0 * (1 / e - 1), 4))
+    _n, lt = dashboard.unaccounted({"load": 1.2, "battery": -3.0}, shellys, lrep)
+    check("unaccounted today takes the losses off as well",
+          round(lt, 3), round(10.0 - 1.6 - 0.3 - 3.0 - loss_day, 3))
+    check("no battery figure, no loss and no subtraction",
+          dashboard.battery_losses({"load": 1.0}, day_rep), (None, None))
     page = dashboard.render({"at": dt.datetime(2026, 12, 24, 11, 0),
                              "sigen": {"error": "off"}, "shellys": shellys,
                              "labels": labels, "agent": {"log": "x"}},
@@ -1842,6 +1860,17 @@ def main() -> int:
         check("Unaccounted closes the circuit list for the period",
               "Unaccounted" in circ_part
               and f"{70.0 - meters - 21.0:.2f} kWh" in circ_part, True)
+        week_l = dict(week, sigen={"TO_LOAD": 70.0, "TO_BATTERY": 100.0,
+                                   "FROM_BATTERY": 80.0})
+        lhtml = dashboard.render_report(week_l).decode().split(
+            "<h2>Circuits</h2>", 1)[1]
+        wl = dashboard.conversion_loss(100.0, 80.0)
+        check("report pages list the battery losses before Unaccounted",
+              f"{wl:.2f} kWh" in lhtml
+              and lhtml.index("Battery conversion losses") < lhtml.index("<b>Unaccounted"),
+              True)
+        check("and take them off Unaccounted",
+              f"{70.0 - meters - 21.0 - wl:.2f} kWh" in lhtml, True)
         short = dict(week, daikin=dict(week["daikin"], days=5))
         check("a heat pump archive missing days gives a reason, not a number",
               dashboard.report_unaccounted(short),
