@@ -1747,6 +1747,97 @@ def main() -> int:
     check("a dead cloud shows a notice, not a stack trace",
           "Sigen cloud unavailable" in tv_down, True)
 
+    print("\nToday is the front page: live state and the day's totals together")
+    labels = {"em": {"em1:1": "Lounge / bedroom", "em1:2": "Ana / Office AC",
+                     "em1:0": "Hob & oven"}, "p": "Fridge"}
+    shellys = [{"host": "em", "gen": 2, "channels": [
+        {"id": "em1:0", "kind": "meter", "watts": 0.0},
+        {"id": "em1:1", "kind": "meter", "watts": 300.0},
+        {"id": "em1:2", "kind": "meter", "watts": 200.0}]},
+        {"host": "p", "gen": 2, "channels": [
+            {"id": "switch:0", "kind": "switch", "on": True, "watts": 40.0}]}]
+    day_rep = {"period": "today", "label": "Today",
+               "start": dt.date(2026, 12, 24), "end": dt.date(2026, 12, 24),
+               "kind": "day", "labels": labels, "em": {},
+               "plugs": {("em", "em1:0"): 1.0, ("em", "em1:1"): 0.4,
+                         ("em", "em1:2"): 0.2, ("p", "switch:0"): 0.3},
+               "sigen": {"TO_LOAD": 10.0},
+               "daikin": {"climateControl": 2.0, "domesticHotWaterTank": 1.0},
+               "zappi": {"total": 5.5, "grid": 5.0, "solar": 0.5},
+               "costs": {"error": "not yet"}}
+    real_env = dashboard.load_env
+    try:
+        dashboard.load_env = lambda: {}
+        check("without the setting, only names with the word AC count",
+              dashboard.hvac_names(labels), {"Ana / Office AC"})
+        dashboard.load_env = lambda: {
+            "DASHBOARD_HVAC_CIRCUITS": "Lounge / bedroom, Ana / Office AC"}
+        hvac = dashboard.hvac_names(labels)
+        check("the setting lists them by name", hvac,
+              {"Lounge / bedroom", "Ana / Office AC"})
+    finally:
+        dashboard.load_env = real_env
+    live = dashboard.live_circuits(shellys, labels)
+    today_c = dashboard.report_circuits(day_rep)
+    hc = dashboard.heating_cooling_block({}, live, today_c,
+                                         day_rep["daikin"], hvac)
+    check("heating & cooling totals heat pump + air-con for the day",
+          "3.60 kWh" in hc, True)
+    check("and its now total is the air-con alone, footnoted",
+          "500 W" in hc and "Air-con only" in hc, True)
+    circ = dashboard.shelly_rows(shellys, labels, today=today_c, skip=hvac)
+    check("the air-con is not listed twice", "Lounge" in circ, False)
+    check("circuits show now and today", "40 W" in circ and "0.30 kWh" in circ,
+          True)
+    now, today_u = dashboard.unaccounted({"load": 1.2}, shellys, day_rep)
+    check("unaccounted now = house - circuit meters (plugs not subtracted)",
+          round(now, 3), 0.7)
+    check("unaccounted today also takes off the heat pump",
+          round(today_u, 3), 10.0 - 1.6 - 3.0)
+    check("no Sigen, no unaccounted figure",
+          dashboard.unaccounted({"error": "x"}, shellys, None), (None, None))
+    page = dashboard.render({"at": dt.datetime(2026, 12, 24, 11, 0),
+                             "sigen": {"error": "off"}, "shellys": shellys,
+                             "labels": labels, "agent": {"log": "x"}},
+                            (dt.datetime(2026, 12, 24, 10, 55), day_rep)
+                            ).decode()
+    check("the front page carries the day's car total", "5.50 kWh" in page,
+          True)
+    check("and says how old the day figures are", "as of 10:55" in page, True)
+    check("the Today tab is the front page",
+          '<a class="on" href="/">Today</a>' in page, True)
+    waiting = dashboard.render({"at": dt.datetime(2026, 12, 24, 11, 0),
+                                "sigen": {"error": "off"}, "shellys": [],
+                                "agent": {"log": "x"}}).decode()
+    check("before the first day report, it says it is working",
+          "Working out today" in waiting, True)
+
+    print("\nThe day report refreshes off the request path")
+    started, clock = [], [dt.datetime(2026, 12, 24, 10, 0)]
+    bg = dashboard._Background(600, lambda: {"n": len(started)},
+                               clock=lambda: clock[0],
+                               start=lambda fn: started.append(fn))
+    check("the first get returns at once with nothing", bg.get(), None)
+    check("and starts one refresh", len(started), 1)
+    bg.get()
+    check("a second get does not start another while busy", len(started), 1)
+    started[0]()
+    check("once done, the value is served",
+          bg.get(), (dt.datetime(2026, 12, 24, 10, 0), {"n": 1}))
+    clock[0] += dt.timedelta(minutes=11)
+    check("a stale value is still served immediately",
+          bg.get()[1], {"n": 1})
+    check("while a refresh is started", len(started), 2)
+    boom = dashboard._Background(600, lambda: 1 / 0,
+                                 start=lambda fn: fn())
+    check("a failing refresh serves nothing rather than raising",
+          boom.get(), None)
+    old_day = dashboard._Background(600, lambda: "x", valid=lambda v: False,
+                                    start=lambda fn: fn())
+    old_day.get()
+    check("an invalid value (yesterday's report) is never served",
+          old_day.get(), None)
+
     print("\n" + "=" * 70)
     if failures:
         print(f"{len(failures)} FAILED:")

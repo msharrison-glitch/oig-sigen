@@ -129,6 +129,15 @@ def shared_sigen_client():
     """A logged-in Sigen cloud client, shared by every reader in this process."""
     global _sigen_client
     import sigencloud
+    # Off-switch, read from .env so it survives a reboot. Added 2026-12-24
+    # when Sigen began answering password logins with an MFA code: every
+    # expired session made this process log in again and send the owner a
+    # code, until Sigen refused with 2005 "sent too frequently". The AGENT
+    # shares the account and needs its logins far more than this page does.
+    from config import load_env
+    if (load_env().get("DASHBOARD_SIGEN_CLOUD") or "").lower() == "off":
+        raise sigencloud.SigenCloudError(
+            "Sigen cloud disabled for the dashboard (DASHBOARD_SIGEN_CLOUD=off)")
     with _sigen_lock:
         if _sigen_client is None:
             _sigen_client = sigencloud.client_from_env()
@@ -1251,7 +1260,8 @@ def heatpump_row(hp: dict) -> str:
             + '</div>')
 
 
-def shelly_rows(shellys, labels=None) -> str:
+def live_circuits(shellys, labels=None) -> list:
+    """(name, watts, state, kind) per circuit, as the live page names them."""
     labels = labels or {}
     live = []
     for device in shellys:
@@ -1304,6 +1314,44 @@ def shelly_rows(shellys, labels=None) -> str:
                 state = "on" if channel.get("on") else "off"
             live.append((name, channel.get("watts"), state, channel["kind"]))
 
+    return live
+
+
+CIRCUIT_HEAD = ('<div class="circuit chead"><div class="cname"></div>'
+                '<div class="cbar"></div><div class="cval">now</div>'
+                '<div class="ckwh">today</div></div>')
+
+
+def circuit_row(name, value, peak, tone="circuit", state="", today=None,
+                with_today=False) -> str:
+    """One circuit line. With a today column the on/off word gives way to the
+    day's kWh, and anything worth saying (unreachable) moves under the name."""
+    if with_today:
+        note = (f'<span class="cnote">{escape(state)}</span>'
+                if state not in ("", "on", "off") else "")
+        return (f'<div class="circuit">'
+                f'<div class="cname">{escape(str(name))}{note}</div>'
+                f'<div class="cbar">{bar(value, peak, tone)}</div>'
+                f'<div class="cval">{watts(value)}</div>'
+                f'<div class="ckwh">{kwh(today)} kWh</div></div>')
+    cls = "on" if state == "on" else ""
+    return (f'<div class="circuit">'
+            f'<div class="cname">{escape(str(name))}</div>'
+            f'<div class="cbar">{bar(value, peak, tone)}</div>'
+            f'<div class="cval">{watts(value)}</div>'
+            f'<div class="cstate {cls}">{escape(state)}</div>'
+            f'</div>')
+
+
+def shelly_rows(shellys, labels=None, today=None, skip=()) -> str:
+    """The Circuits panel. `today` (name -> kWh) adds a column for the day so
+    far, and also lists circuits that have a day total but no live reading;
+    `skip` leaves out names shown elsewhere (the air-con, under heating)."""
+    live = [r for r in live_circuits(shellys, labels) if r[0] not in skip]
+    if today is not None:
+        seen = {str(r[0]) for r in live}
+        live += [(name, None, "", None) for name in today
+                 if name not in seen and name not in skip]
     if not live:
         return '<p class="empty">none configured</p>'
     # Alphabetical by label, not by the order the devices were polled -- that
@@ -1312,17 +1360,11 @@ def shelly_rows(shellys, labels=None) -> str:
     # Case-insensitive, name as tiebreak, so it is stable.
     live.sort(key=lambda r: (str(r[0]).lower(), str(r[0])))
     peak = max([abs(w) for _n, w, _s, _k in live if w] or [1.0])
-    out = []
-    for name, value, state, _kind in live:
-        cls = "on" if state == "on" else ""
-        out.append(
-            f'<div class="circuit">'
-            f'<div class="cname">{escape(str(name))}</div>'
-            f'<div class="cbar">{bar(value, peak, "circuit")}</div>'
-            f'<div class="cval">{watts(value)}</div>'
-            f'<div class="cstate {cls}">{escape(state)}</div>'
-            f'</div>')
-    return "".join(out)
+    with_today = today is not None
+    return ((CIRCUIT_HEAD if with_today else "") + "".join(
+        circuit_row(name, value, peak, state=state,
+                    today=(today or {}).get(str(name)), with_today=with_today)
+        for name, value, state, _kind in live))
 
 
 def value_now(points):
@@ -1678,7 +1720,219 @@ def hero(snap: dict) -> str:
         for value, caption, tone, sub in hero_cards(snap))
 
 
-def render(snap: dict) -> bytes:
+def nav_links(current: str) -> str:
+    """The period tabs. Today IS the front page: live state and the day's
+    totals on one screen, so it links to / rather than to a report."""
+    return " ".join(
+        f'<a class="{"on" if key == current else ""}" '
+        f'href="{"/" if key == "today" else f"/report?period={key}"}">'
+        f'{escape(name)}</a>'
+        for key, name, _kind in PERIODS)
+
+
+def hvac_names(labels=None) -> set:
+    """Circuits that heat or cool the house, shown beside the heat pump.
+
+    DASHBOARD_HVAC_CIRCUITS in .env is a comma-separated list of circuit
+    names as the page shows them. Without it, any circuit whose name has the
+    word AC in it counts -- which misses a unit named for its room, hence the
+    setting."""
+    try:
+        listed = load_env().get("DASHBOARD_HVAC_CIRCUITS") or ""
+    except ConfigError:
+        listed = ""
+    if listed.strip():
+        return {n.strip() for n in listed.split(",") if n.strip()}
+    names = set()
+    for entry in (labels or {}).values():
+        for name in (entry.values() if isinstance(entry, dict) else [entry]):
+            if isinstance(name, str) and re.search(r"\bAC\b", name):
+                names.add(name)
+    return names
+
+
+def heating_cooling_block(hp, live, today_circuits, daikin, hvac) -> str:
+    """Heat pump and air-con together: what heats and cools the house.
+
+    The heat pump has NO live power figure -- Daikin reports kWh per day and
+    the Sigen does not see it -- so the "now" total is the air-con alone, and
+    the page says so rather than letting 0 W read as "heat pump off"."""
+    ac_live = {str(n): w for n, w, _s, _k in live if str(n) in hvac}
+    names = sorted(set(ac_live) | {n for n in (today_circuits or {})
+                                   if n in hvac},
+                   key=lambda n: (n.lower(), n))
+    rows = [heatpump_row(hp or {})]
+    if not names and daikin is None:
+        return "".join(rows)
+    peak = max([abs(w) for w in ac_live.values() if w] or [1.0])
+    rows.append(CIRCUIT_HEAD)
+    total, now_total = 0.0, None
+    if daikin is not None:
+        if daikin.get("error"):
+            rows.append(circuit_row("Heat pump", None, peak, "heat",
+                                    f'unavailable ({daikin["error"]})',
+                                    None, True))
+        else:
+            for label, key in (("Heat pump \u2014 heating", "climateControl"),
+                               ("Heat pump \u2014 hot water",
+                                "domesticHotWaterTank")):
+                value = daikin.get(key)
+                total += value or 0.0
+                rows.append(circuit_row(label, None, peak, "heat", "",
+                                        value, True))
+    for name in names:
+        w, k = ac_live.get(name), (today_circuits or {}).get(name)
+        if isinstance(w, (int, float)):
+            now_total = (now_total or 0.0) + w
+        if isinstance(k, (int, float)):
+            total += k
+        rows.append(circuit_row(name, w, peak, "heat", "", k, True))
+    rows.append(f'<div class="circuit ctotal"><div class="cname">Total</div>'
+                f'<div class="cbar"></div>'
+                f'<div class="cval">{watts(now_total)}'
+                f'{"<sup>*</sup>" if names else ""}</div>'
+                f'<div class="ckwh">{kwh(total)} kWh</div></div>')
+    if names:
+        rows.append('<p class="fnote"><sup>*</sup> Air-con only. The heat pump '
+                    'has no live power reading: Daikin reports kWh per day, '
+                    'and the Sigen does not see it.</p>')
+    return "".join(rows)
+
+
+def unaccounted(sigen, shellys, rep) -> tuple:
+    """House consumption no meter of ours explains: (kW now, kWh today).
+
+    The Sigen's house figure minus the WHOLE-CIRCUIT meters (the Pro 3EM
+    channels; plugs sit downstream of those and would count twice), minus the
+    heat pump for the day. It is a residual and carries everything unmetered
+    -- lights, sockets, standby -- AND the inverter's conversion losses,
+    because the Sigen's load figure is itself derived. The car is outside the
+    plant CT and was never in it. Now cannot take the heat pump off: it has no
+    live power reading, so the live figure still includes it."""
+    now = None
+    load = (sigen or {}).get("load")
+    metered = metered_circuits(shellys)
+    if isinstance(load, (int, float)) and metered is not None:
+        now = load - metered
+    today = None
+    if rep:
+        house = (rep.get("sigen") or {}).get("TO_LOAD")
+        meters = [v for (_h, ch), v in (rep.get("plugs") or {}).items()
+                  if str(ch).startswith("em") and isinstance(v, (int, float))]
+        d = rep.get("daikin") or {}
+        heat = [d.get(k) for k in ("climateControl", "domesticHotWaterTank")]
+        if (isinstance(house, (int, float)) and meters and not d.get("error")
+                and all(isinstance(h, (int, float)) for h in heat)):
+            today = float(house) - sum(meters) - sum(heat)
+    return now, today
+
+
+def unaccounted_row(sigen, shellys, rep) -> str:
+    now, today = unaccounted(sigen, shellys, rep)
+    return (f'<div class="circuit ctotal"><div class="cname">Unaccounted'
+            f'<span class="cnote">house total minus meters; now includes the '
+            f'heat pump</span></div><div class="cbar"></div>'
+            f'<div class="cval">{watts(now * 1000 if now is not None else None)}'
+            f'</div><div class="ckwh">{kwh(today)} kWh</div></div>')
+
+
+def today_panels(day) -> dict:
+    """Money, Balance and Car for today, from the background day report.
+
+    `day` is (computed at, report) or None while the first one is still being
+    worked out -- the report takes ~7 s cold, and the live page must not wait
+    for it on its 30 s refresh."""
+    if not day:
+        waiting = ('<p class="empty">Working out today\'s totals &mdash; '
+                   'they appear on the next refresh.</p>')
+        return {"money": waiting, "balance": waiting, "car": waiting,
+                "asof": ""}
+    at, rep = day
+    expected = max(1, (rep["end"] - rep["start"]).days * 48 + 48)
+    z = rep.get("zappi") or {}
+    if z.get("error"):
+        car = circuit_row("Zappi", None, 1, "ev",
+                          f'unavailable ({z["error"]})', None, True)
+    else:
+        car = (f'<div class="circuit"><div class="cname">Zappi'
+               f'<span class="cnote">{kwh(z.get("grid"))} from grid, '
+               f'{kwh(z.get("solar"))} diverted solar</span></div>'
+               f'<div class="cbar"></div><div class="cval"></div>'
+               f'<div class="ckwh">{kwh(z.get("total"))} kWh</div></div>')
+    return {"money": money_block(rep.get("costs") or {}, expected),
+            "balance": balance_block(balance(rep, expected)),
+            "car": car,
+            "asof": f'<span class="asof">as of {at:%H:%M}</span>'}
+
+
+# The day report's blocks, restyled for the live page. Scoped under .rep
+# because the live page already uses .bar (the thin flow bars) and .seg (the
+# schedule strip) for different things; these rules put them back the way
+# the report draws them, inside a .rep panel only.
+TODAY_CSS = """
+.rep { --tipbg:#e9eef1; --tipfg:#10161a; }
+@media (prefers-color-scheme: light) { .rep { --tipbg:#1e252a; --tipfg:#f4f7f9; } }
+.rep .barrow { margin:0 0 .9rem; position:relative; }
+.rep .cap2 { font-size:.66rem; font-weight:700; letter-spacing:.12em;
+  text-transform:uppercase; color:var(--muted); margin-bottom:.3rem; }
+.rep .bar { display:flex; gap:2px; height:38px; background:none;
+  border-radius:0; overflow:visible; }
+.rep .seg { position:relative; top:auto; bottom:auto; border-radius:3px;
+  display:flex; align-items:center; justify-content:center; min-width:0;
+  cursor:default; }
+.rep .sv { font-size:12px; font-weight:700; color:#fff; padding:0 3px;
+  overflow:hidden; white-space:nowrap; }
+.rep .tip { position:absolute; left:0; right:0; bottom:calc(100% + 6px);
+  background:var(--tipbg); color:var(--tipfg); padding:.4rem .6rem;
+  border-radius:7px; font-size:.78rem; text-align:center; opacity:0;
+  pointer-events:none; z-index:6; }
+.rep .barrow .seg { position:static; }
+.rep .seg:hover .tip, .rep .seg:focus .tip { opacity:1; }
+.rep .tip i { font-style:normal; opacity:.72; }
+.rep .s-solar { background:var(--solar); } .rep .s-grid { background:var(--grid); }
+.rep .s-batt { background:var(--batt); } .rep .s-house { background:var(--house); }
+.rep .s-ev { background:var(--ev); }
+.rep .s-gap { background:repeating-linear-gradient(45deg, #8b969d 0 3px,
+  transparent 3px 6px); border:1px solid #8b969d; }
+.rep .keys { list-style:none; display:flex; flex-wrap:wrap; gap:.1rem 1rem;
+  margin:.4rem 0 0; padding:0; font-size:.8rem; color:var(--muted); }
+.rep .keys li { display:flex; align-items:center; gap:.35rem; }
+.rep .keys b { color:var(--text); font-weight:650; }
+.rep .keys i { width:10px; height:10px; border-radius:2px; display:inline-block; }
+.rep .k-solar { background:var(--solar); } .rep .k-grid { background:var(--grid); }
+.rep .k-batt { background:var(--batt); } .rep .k-house { background:var(--house); }
+.rep .k-ev { background:var(--ev); } .rep .k-gap { background:#8b969d; }
+.rep .money { margin:.1rem 0 .6rem; }
+.rep .mbig { font-size:1.7rem; font-weight:680; letter-spacing:-.02em;
+  font-variant-numeric:tabular-nums; line-height:1.05; }
+.rep .mbig.settling { color:var(--muted); font-size:1.3rem; }
+.rep .money.good .mbig { color:var(--cheap); } .rep .money.bad .mbig { color:var(--peak); }
+.rep .settled { font-size:.7rem; font-weight:600; color:var(--muted); margin-left:.5rem; }
+.rep .mrow { display:grid; grid-template-columns:1fr 6rem 6rem; gap:.5rem;
+  padding:.3rem 0; border-bottom:1px solid var(--line); font-size:.9rem; }
+.rep .mrow .good { color:var(--cheap); } .rep .mrow .bad { color:var(--peak); }
+.rep .value { text-align:right; font-variant-numeric:tabular-nums; font-weight:640; }
+.rep .empty, .rep .muted { color:var(--muted); font-size:.8rem; }
+.chead { padding-top:0; }
+.chead .cval, .chead .ckwh { font-size:.64rem; text-transform:uppercase;
+  letter-spacing:.1em; color:var(--muted); font-weight:650; }
+.ckwh { grid-area:state; text-align:right; font-variant-numeric:tabular-nums;
+  font-weight:600; font-size:.9rem; color:var(--muted); white-space:nowrap; }
+.cnote { display:block; font-size:.72rem; color:var(--muted); }
+.ctotal { border-top:2px solid var(--line); }
+.ctotal .cname, .ctotal .cval, .ctotal .ckwh { font-weight:700; color:var(--text); }
+.fnote { color:var(--muted); font-size:.74rem; margin:.5rem 0 0; }
+.asof { text-transform:none; letter-spacing:0; font-weight:500; margin-left:.4rem; }
+.panel .hp { margin-bottom:.5rem; }
+.circuit { grid-template-columns:minmax(9.5rem, auto) 1fr 4.4rem 5.4rem; }
+@media (max-width:560px) {
+  .rep .mrow { grid-template-columns:1fr 5.2rem 5.2rem; }
+  .circuit { grid-template-columns:1fr 4.2rem 4.9rem; }
+}
+"""
+
+
+def render(snap: dict, day=None) -> bytes:
     sigen = snap["sigen"]
     holding = snap["agent"].get("holding")
     banner = ""
@@ -1686,6 +1940,12 @@ def render(snap: dict) -> bytes:
         banner = ('<div class="banner">Commanding a cheap slot now &mdash; '
                   'this import is at the off-peak rate</div>')
     tariff = snap.get("tariff_soc") or {}
+    labels = snap.get("labels")
+    live = live_circuits(snap.get("shellys") or [], labels)
+    hvac = hvac_names(labels)
+    rep = day[1] if day else None
+    today_circuits = report_circuits(rep) if rep else None
+    panels = today_panels(day)
     return f"""<!doctype html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta http-equiv="refresh" content="{PAGE_REFRESH_SECONDS}">
@@ -1867,19 +2127,13 @@ nav a.on {{ background:var(--cheap); color:#04231a; border-color:var(--cheap);
 footer {{ color:var(--muted); font-size:.75rem; line-height:1.5;
   margin-top:.4rem; }}
 footer code {{ font-size:.95em; }}
+{TODAY_CSS}
 </style></head><body>
 <header>
   <h1>8 Sycamore Ave</h1>
   <div class="when">{snap['at']:%a %d %b %H:%M:%S} &middot; read-only</div>
 </header>
-<nav>
-  <a class="on" href="/">Live</a>
-  <a href="/report?period=today">Today</a>
-  <a href="/report?period=yesterday">Yesterday</a>
-  <a href="/report?period=last7">Last 7 days</a>
-  <a href="/report?period=month">This month</a>
-  <a href="/report?period=lastmonth">Last month</a>
-</nav>
+<nav>{nav_links('today')}</nav>
 
 <div class="cards">{hero(snap)}</div>
 {banner}
@@ -1889,11 +2143,20 @@ footer code {{ font-size:.95em; }}
     <div class="panel">
       <h2>Now</h2>
       {flow_rows(sigen, snap.get("zappi"), snap.get("shellys"))}
-      {heatpump_row(snap.get("heatpump") or {})}
+    </div>
+    <div class="panel">
+      <h2>Heating &amp; cooling</h2>
+      {heating_cooling_block(snap.get("heatpump") or {}, live, today_circuits,
+                             (rep or {}).get("daikin"), hvac)}
     </div>
     <div class="panel">
       <h2>Circuits</h2>
-      {shelly_rows(snap['shellys'], snap.get('labels'))}
+      {shelly_rows(snap['shellys'], labels, today=today_circuits, skip=hvac)}
+      {unaccounted_row(sigen, snap.get('shellys'), rep)}
+    </div>
+    <div class="panel">
+      <h2>Car today</h2>
+      {panels["car"]}
     </div>
   </div>
   <div>
@@ -1907,6 +2170,14 @@ footer code {{ font-size:.95em; }}
     <div class="panel">
       <h2>Agent &amp; cheap slots</h2>
       {agent_block(snap['agent'])}
+    </div>
+    <div class="panel rep">
+      <h2>Money today {panels["asof"]}</h2>
+      {panels["money"]}
+    </div>
+    <div class="panel rep">
+      <h2>Balance today</h2>
+      {panels["balance"]}
     </div>
   </div>
 </div>
@@ -1957,6 +2228,55 @@ class _KeyedCache:
                 value = produce()
                 self.entries[key] = (time.time(), value)
             return value
+
+
+class _Background:
+    """A value refreshed OFF the request path: get() never waits.
+
+    Today's report takes ~7 s cold (measured on the NAS, 2026-12-24) and the
+    front page refreshes every 30 s, so computing it inline would stall the
+    page for seven seconds every time the cache expired. Instead the first
+    get() starts a refresh and returns None, and every later get() returns the
+    last good (when, value) at once, starting a new refresh once it is older
+    than `seconds`. A value whose `valid` check fails (yesterday's report
+    after midnight) is never served. An exception keeps the old value."""
+
+    def __init__(self, seconds, produce, valid=lambda v: True,
+                 clock=datetime.now, start=None):
+        self.seconds, self.produce, self.valid = seconds, produce, valid
+        self.clock = clock
+        self.start = start or (lambda fn: threading.Thread(
+            target=fn, daemon=True).start())
+        self.lock = threading.Lock()
+        self.value = None              # (computed at, value)
+        self.busy = False
+
+    def _run(self):
+        try:
+            value = self.produce()
+            with self.lock:
+                self.value = (self.clock(), value)
+        except Exception as exc:                  # noqa: BLE001
+            print(f"background refresh failed: {exc!r}", file=sys.stderr)
+        finally:
+            with self.lock:
+                self.busy = False
+
+    def get(self):
+        with self.lock:
+            current = self.value
+            if current is not None and not self.valid(current[1]):
+                current = self.value = None
+            stale = (current is None or (self.clock() - current[0]).total_seconds()
+                     > self.seconds)
+            launch = stale and not self.busy
+            if launch:
+                self.busy = True
+        # Outside the lock: _run takes it, and a starter that runs the
+        # refresh inline (the tests do) would otherwise deadlock.
+        if launch:
+            self.start(self._run)
+        return current
 
 
 TV_REFRESH_SECONDS = 30
@@ -2025,6 +2345,11 @@ body {{ font-family:Helvetica,Arial,sans-serif; padding:2vw; }}
 def make_handler(shelly_hosts, log_path, cache, labels=None, history=True,
                  em_host=None, report_cache=None):
     report_cache = report_cache or _KeyedCache(REPORT_CACHE_SECONDS)
+    today_report = _Background(
+        REPORT_CACHE_SECONDS,
+        lambda: report_snapshot("today", shelly_hosts, labels, em_host),
+        valid=lambda rep: rep["start"] == datetime.now().date())
+
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_args):
             pass                                   # quiet by default
@@ -2036,7 +2361,7 @@ def make_handler(shelly_hosts, log_path, cache, labels=None, history=True,
                 ctype = "text/plain"
             elif path in ("/", "/index.html"):
                 snap = cache.get(lambda: snapshot(shelly_hosts, log_path, labels, history))
-                body = render(snap)
+                body = render(snap, today_report.get())
                 ctype = "text/html; charset=utf-8"
             elif path == "/tv":
                 snap = cache.get(lambda: snapshot(shelly_hosts, log_path, labels, history))
@@ -2048,6 +2373,13 @@ def make_handler(shelly_hosts, log_path, cache, labels=None, history=True,
                 period = (query.get("period") or ["today"])[0]
                 if period not in dict((p[0], p) for p in PERIODS):
                     period = "today"
+                if period == "today":
+                    # Today is the front page now; keep old links working.
+                    self.send_response(302)
+                    self.send_header("Location", "/")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
                 # Its own cache: a month total does not change minute to
                 # minute, and the Zappi is a call per day.
                 snap = report_cache.get(
@@ -2874,11 +3206,34 @@ def balance_block(bal) -> str:
             + note + '</p>')
 
 
+def report_circuits(rep: dict) -> dict:
+    """Circuit name -> kWh over the report's period, named as the live page
+    names them."""
+    named = {}
+
+    def add(name, value):
+        if isinstance(value, (int, float)):
+            named[str(name)] = named.get(str(name), 0.0) + float(value)
+        else:
+            named.setdefault(str(name), value)
+
+    for channel, value in (rep.get("em") or {}).items():
+        name = channel
+        for _host, entry in (rep["labels"] or {}).items():
+            if isinstance(entry, dict) and channel in entry:
+                name = entry[channel]
+        add(name, value)
+    for (host, channel), value in (rep.get("plugs") or {}).items():
+        entry = (rep["labels"] or {}).get(host)
+        name = entry if isinstance(entry, str) else (
+            entry.get(channel, f"{host} {channel}")
+            if isinstance(entry, dict) else f"{host} {channel}")
+        add(name, value)
+    return named
+
+
 def render_report(rep: dict) -> bytes:
-    tabs = '<a href="/">Live</a> ' + " ".join(
-        f'<a class="{"on" if key == rep["period"] else ""}" '
-        f'href="/report?period={key}">{escape(name)}</a>'
-        for key, name, _kind in PERIODS)
+    tabs = nav_links(rep["period"])
 
     s = rep["sigen"]
     if s.get("error"):
@@ -2934,26 +3289,7 @@ def render_report(rep: dict) -> bytes:
     # channels -- a two-relay device under a single string label -- so they are
     # summed rather than listed twice. Same rule as the live page; see
     # shelly_rows. A dict label in .shelly-labels.json keeps them apart.
-    named = {}
-
-    def add(name, value):
-        if isinstance(value, (int, float)):
-            named[str(name)] = named.get(str(name), 0.0) + float(value)
-        else:
-            named.setdefault(str(name), value)
-
-    for channel, value in (rep.get("em") or {}).items():
-        name = channel
-        for _host, entry in (rep["labels"] or {}).items():
-            if isinstance(entry, dict) and channel in entry:
-                name = entry[channel]
-        add(name, value)
-    for (host, channel), value in (rep.get("plugs") or {}).items():
-        entry = (rep["labels"] or {}).get(host)
-        name = entry if isinstance(entry, str) else (
-            entry.get(channel, f"{host} {channel}")
-            if isinstance(entry, dict) else f"{host} {channel}")
-        add(name, value)
+    named = report_circuits(rep)
 
     circuits = [f'<tr><td class="label">{escape(name)}</td>'
                 f'<td class="value">{kwh(value)} kWh</td></tr>'
