@@ -1828,6 +1828,31 @@ def unaccounted(sigen, shellys, rep) -> tuple:
     return now, today
 
 
+def report_unaccounted(rep: dict) -> tuple:
+    """(kWh, reason) for a report period; kWh is None when a part is missing.
+
+    Same residual as the live page's today figure. A residual is only as good
+    as its weakest input, and it fails LOUD in the wrong direction: a meter
+    history that starts mid-period, or a heat pump archive missing days, does
+    not shrink the number, it inflates it by everything not subtracted. So a
+    period either has every input for every day, or it gets a reason."""
+    start, end = rep.get("start"), rep.get("end")
+    since = rep.get("recording_since")
+    if since is not None and start is not None and since.date() > start:
+        return None, f"meter history starts {since:%d %b}"
+    d = rep.get("daikin") or {}
+    if d.get("error"):
+        return None, "no heat pump figures"
+    if (d.get("source") != "monthly archive" and start is not None
+            and end is not None and d.get("days", 0) < (end - start).days + 1):
+        return None, (f"heat pump archived for {d.get('days', 0)} of "
+                      f"{(end - start).days + 1} days")
+    if (rep.get("sigen") or {}).get("error"):
+        return None, "no Sigen house figure"
+    value = unaccounted(None, None, rep)[1]
+    return value, (None if value is not None else "not enough data")
+
+
 def unaccounted_row(sigen, shellys, rep) -> str:
     now, today = unaccounted(sigen, shellys, rep)
     return (f'<div class="circuit ctotal"><div class="cname">Unaccounted'
@@ -3293,10 +3318,32 @@ def render_report(rep: dict) -> bytes:
     # shelly_rows. A dict label in .shelly-labels.json keeps them apart.
     named = report_circuits(rep)
 
+    # Heating & cooling, grouped as on the live page: the heat pump's two
+    # Daikin figures plus the air-con circuits named in DASHBOARD_HVAC_CIRCUITS,
+    # which then leave the circuit list so nothing is shown twice.
+    hvac = hvac_names(rep.get("labels"))
+    ac = sorted(((n, v) for n, v in named.items() if n in hvac),
+                key=lambda r: (r[0].lower(), r[0]))
+    heat += "".join(f'<tr><td class="label">{escape(n)}</td>'
+                    f'<td class="value">{kwh(v)} kWh</td></tr>' for n, v in ac)
+    parts = [] if d.get("error") else [d.get("climateControl"),
+                                         d.get("domesticHotWaterTank")]
+    parts += [v for _n, v in ac]
+    if parts and all(isinstance(v, (int, float)) for v in parts):
+        heat += (f'<tr class="total"><td class="label"><b>Total</b></td>'
+                 f'<td class="value"><b>{kwh(sum(parts))} kWh</b></td></tr>')
+
     circuits = [f'<tr><td class="label">{escape(name)}</td>'
                 f'<td class="value">{kwh(value)} kWh</td></tr>'
                 for name, value in sorted(named.items(),
-                                          key=lambda r: (r[0].lower(), r[0]))]
+                                          key=lambda r: (r[0].lower(), r[0]))
+                if name not in hvac]
+    left, why = report_unaccounted(rep)
+    circuits.append(
+        f'<tr class="total"><td class="label"><b>Unaccounted</b><br><span class="note">'
+        f'house total minus meters and heat pump; includes conversion losses'
+        f'{" &mdash; " + escape(why) if why else ""}</span></td>'
+        f'<td class="value">{kwh(left)} kWh</td></tr>')
     since = rep.get("recording_since")
     if not rep.get("plugs"):
         note = ("plug history starts when the recorder does"
@@ -3459,8 +3506,11 @@ the two import and export figures are different instruments answering
 different questions and will not match.</p>
 <table>{sigen_rows}</table>
 
-<h2>Devices</h2>
-<table>{zap}{heat}</table>
+<h2>Heating &amp; cooling</h2>
+<table>{heat}</table>
+
+<h2>Car</h2>
+<table>{zap}</table>
 
 <h2>Circuits</h2>
 <table>{"".join(circuits)}</table>

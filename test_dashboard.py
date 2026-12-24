@@ -1812,6 +1812,50 @@ def main() -> int:
     check("before the first day report, it says it is working",
           "Working out today" in waiting, True)
 
+    print("\nReport pages: Heating & cooling grouped, Unaccounted at the end")
+    week = dict(day_rep, period="last7", label="Last 7 days", kind="days",
+                start=dt.date(2026, 12, 18), end=dt.date(2026, 12, 24),
+                recording_since=dt.datetime(2026, 10, 1, 9, 0),
+                daikin={"climateControl": 14.0, "domesticHotWaterTank": 7.0,
+                        "days": 7}, sigen={"TO_LOAD": 70.0})
+    try:
+        dashboard.load_env = lambda: {
+            "DASHBOARD_HVAC_CIRCUITS": "Lounge / bedroom, Ana / Office AC"}
+        rhtml = dashboard.render_report(week).decode()
+        hc_part = rhtml.split("Heating &amp; cooling", 1)[1].split("<h2>", 1)[0]
+        circ_part = rhtml.split("<h2>Circuits</h2>", 1)[1]
+        ac_names = sorted(n for n in dashboard.report_circuits(week)
+                          if n in {"Lounge / bedroom", "Ana / Office AC"})
+        check("the air-con circuits sit under Heating & cooling",
+              all(__import__("html").escape(n) in hc_part for n in ac_names) and bool(ac_names),
+              True)
+        check("and not again under Circuits",
+              any(__import__("html").escape(n) in circ_part for n in ac_names), False)
+        ac_sum = sum(v for n, v in dashboard.report_circuits(week).items()
+                     if n in ac_names)
+        check("with a total of heat pump + air-con",
+              f"{14.0 + 7.0 + ac_sum:.2f} kWh" in hc_part, True)
+        meters = sum(v for (h, ch), v in week["plugs"].items()
+                     if str(ch).startswith("em"))
+        check("Unaccounted closes the circuit list for the period",
+              "Unaccounted" in circ_part
+              and f"{70.0 - meters - 21.0:.2f} kWh" in circ_part, True)
+        short = dict(week, daikin=dict(week["daikin"], days=5))
+        check("a heat pump archive missing days gives a reason, not a number",
+              dashboard.report_unaccounted(short),
+              (None, "heat pump archived for 5 of 7 days"))
+        late = dict(week, recording_since=dt.datetime(2026, 12, 20, 8, 0))
+        check("so does meter history that starts mid-period",
+              dashboard.report_unaccounted(late), (None, "meter history starts 20 Dec"))
+        month = dict(week, kind="month", start=dt.date(2026, 11, 1),
+                     end=dt.date(2026, 11, 30),
+                     daikin={"climateControl": 60.0, "domesticHotWaterTank": 30.0,
+                             "days": 1, "source": "monthly archive"})
+        check("a whole month from the monthly archive counts as complete",
+              dashboard.report_unaccounted(month)[1], None)
+    finally:
+        dashboard.load_env = real_env
+
     print("\nThe day report refreshes off the request path")
     started, clock = [], [dt.datetime(2026, 12, 24, 10, 0)]
     bg = dashboard._Background(600, lambda: {"n": len(started)},
