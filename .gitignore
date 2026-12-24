@@ -56,3 +56,5 @@ probe_instant-*.log
 statements/
 .battery-alert.json
 battery-alert.log
+.sigen-session.json
+.sigen-session.json.tmp

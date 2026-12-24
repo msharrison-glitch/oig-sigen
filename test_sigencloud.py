@@ -226,6 +226,167 @@ def main() -> int:
     check("raises rather than retrying forever", raised, True)
     check("having tried the login only once", rec2.logins, 1)
 
+    print("\nThe password is the last resort: saved session, refresh, cooldown")
+    import json, tempfile, time as _time
+    from pathlib import Path as _P
+
+    class Server:
+        """Fake token endpoint: records each grant, answers by script."""
+        def __init__(self, refresh_ok=True, password_ok=True):
+            self.grants, self.refresh_ok, self.password_ok = [], refresh_ok, \
+                password_ok
+            self.device_ids = []
+        def __call__(self, request, timeout=None):
+            url = request.full_url
+            if url.endswith("auth/oauth/token"):
+                form = urllib.parse.parse_qs(request.data.decode())
+                grant = form["grant_type"][0]
+                self.grants.append(grant)
+                if grant == "password":
+                    self.device_ids.append(form["userDeviceId"][0])
+                ok = self.refresh_ok if grant == "refresh_token" \
+                    else self.password_ok
+                if not ok:
+                    return _resp({"code": 2005, "msg": "mfa verification "
+                                  "code sent too frequently", "data": None})
+                n = len(self.grants)
+                return _resp({"code": 0, "data": {
+                    "access_token": f"a{n}", "refresh_token": f"r{n}",
+                    "expires_in": 43200}})
+            return _resp({"code": 0, "data": {"stationId": 7}})
+
+    import urllib.parse
+    tmp = _P(tempfile.mkdtemp())
+    path = tmp / "session.json"
+
+    def run(server, fn):
+        urllib.request.urlopen = server
+        try:
+            return fn()
+        finally:
+            urllib.request.urlopen = real_urlopen
+
+    srv = Server()
+    a = sigencloud.SigenCloud("u", "pw", session_path=path)
+    run(srv, a.ensure)
+    check("a first process signs in with the password", srv.grants,
+          ["password"])
+    check("and saves the session 0600",
+          oct(path.stat().st_mode & 0o777), "0o600")
+    b = sigencloud.SigenCloud("u", "pw", session_path=path)
+    run(srv, b.ensure)
+    check("a second process (or a restart) reuses it: no new sign-in",
+          srv.grants, ["password"])
+    check("with the same device id", b.user_device_id, a.user_device_id)
+
+    srv = Server()
+    data = json.loads(path.read_text())
+    data["expires_at"] = _time.time() - 5
+    path.write_text(json.dumps(data))
+    c = sigencloud.SigenCloud("u", "pw", session_path=path)
+    run(srv, c.ensure)
+    check("an expired session is renewed with the refresh token",
+          srv.grants, ["refresh_token"])
+
+    srv = Server(refresh_ok=False, password_ok=False)
+    data = json.loads(path.read_text())
+    data["expires_at"] = _time.time() - 5
+    path.write_text(json.dumps(data))
+    d = sigencloud.SigenCloud("u", "pw", session_path=path)
+    try:
+        run(srv, d.ensure)
+        raised = False
+    except sigencloud.SigenCloudError:
+        raised = True
+    check("refresh refused, then password refused: it raises", raised, True)
+    check("having tried each once", srv.grants, ["refresh_token", "password"])
+    e = sigencloud.SigenCloud("u", "pw", session_path=path)
+    srv.grants = []
+    try:
+        run(srv, e.ensure)
+    except sigencloud.SigenCloudError as exc:
+        msg = str(exc)
+    check("inside the cooldown no process asks for the password again",
+          srv.grants, ["refresh_token"])
+    check("and says why", "paused" in msg, True)
+    e.urgent = True
+    srv.grants = []
+    try:
+        run(srv, e.ensure)
+    except sigencloud.SigenCloudError:
+        pass
+    check("but an urgent caller (stopping a charge) still tries",
+          srv.grants, ["refresh_token", "password"])
+
+    srv = Server()
+    f = sigencloud.SigenCloud("u", "pw", session_path=path)
+    data = json.loads(path.read_text())
+    data.update(access_token="good", expires_at=_time.time() + 3600)
+    path.write_text(json.dumps(data))
+    run(srv, lambda: f.login(rejected="good"))
+    check("a token the server just rejected is not adopted from the file",
+          f.token != "good" and srv.grants[0] == "refresh_token", True)
+    check("a successful sign-in clears the cooldown",
+          json.loads(path.read_text()).get("password_failed_at"), None)
+    check("no session file: nothing is written",
+          sigencloud.SigenCloud("u", "pw").session_path, None)
+
+    print("\nAn emailed code (MFA, code 2001) is answered once, then refresh")
+
+    class MfaServer:
+        """Password -> 2001 challenge; login_mfa with the right code -> tokens."""
+        def __init__(self):
+            self.forms = []
+        def __call__(self, request, timeout=None):
+            if request.full_url.endswith("auth/oauth/token"):
+                form = {k: v[0] for k, v in
+                        urllib.parse.parse_qs(request.data.decode()).items()}
+                self.forms.append(form)
+                g = form["grant_type"]
+                if g == "password":
+                    return _resp({"code": 2001, "msg": "mfa required", "data": {
+                        "challenge_id": "ch1", "verify_type": "EMAIL_CODE",
+                        "masked_target": "x***@example.com", "expires_in": 600}})
+                if g == "login_mfa" and form.get("challenge_id") == "ch1" \
+                        and form.get("verification_code") == "123456":
+                    return _resp({"code": 0, "data": {
+                        "access_token": "am", "refresh_token": "rm",
+                        "expires_in": 43200}})
+                if g == "refresh_token" and form.get("refresh_token") == "rm":
+                    return _resp({"code": 0, "data": {
+                        "access_token": "ar", "refresh_token": "rm2",
+                        "expires_in": 43200}})
+                return _resp({"code": 2002, "msg": "bad code", "data": None})
+            return _resp({"code": 0, "data": {"stationId": 7}})
+
+    mpath = tmp / "mfa.json"
+    ms = MfaServer()
+    m = sigencloud.SigenCloud("u", "pw", session_path=mpath)
+    try:
+        run(ms, m.login)
+        raised = None
+    except sigencloud.MfaRequired as exc:
+        raised = exc
+    check("a 2001 reply raises MfaRequired carrying the challenge",
+          (raised.challenge_id, raised.masked_target) if raised else None,
+          ("ch1", "x***@example.com"))
+    check("and is recorded, so other processes do not trigger more emails",
+          bool(json.loads(mpath.read_text()).get("password_failed_at")), True)
+    run(ms, lambda: m.verify_mfa("ch1", " 123456 "))
+    last = ms.forms[-1]
+    check("the code is sent as grant_type=login_mfa with the same device id",
+          (last["grant_type"], last["verification_code"],
+           last["user_device_id"] == ms.forms[0]["user_device_id"]),
+          ("login_mfa", "123456", True))
+    saved = json.loads(mpath.read_text())
+    check("which saves the session and clears the cooldown",
+          (saved["refresh_token"], saved.get("password_failed_at")), ("rm", None))
+    n = sigencloud.SigenCloud("u", "pw", session_path=mpath)
+    n._save_session(expires_at=0)
+    run(ms, n.ensure)
+    check("once the token expires, the refresh grant renews it: no password, no code",
+          [f["grant_type"] for f in ms.forms[2:]], ["refresh_token"])
+
     print("\n" + "=" * 62)
     if failures:
         print(f"{len(failures)} FAILED:")

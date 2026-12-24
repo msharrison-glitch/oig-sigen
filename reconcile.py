@@ -968,7 +968,14 @@ class Reconciler:
             # had genuinely taken. See set_mode_verified for the correction.
             # The check stays -- it is cheap and it catches both -- but one
             # agent per plant is what actually prevents that failure.
-            self.cloud.set_mode_verified(int(restore), int(profile))
+            # Urgent: a refused sign-in elsewhere must not make this wait out
+            # the password cooldown. Stopping a charge is the one call that
+            # cannot be put off. See sigencloud.PASSWORD_COOLDOWN.
+            self.cloud.urgent = True
+            try:
+                self.cloud.set_mode_verified(int(restore), int(profile))
+            finally:
+                self.cloud.urgent = False
             log.info("cloud: restored mode %s", restore)
         except Exception as exc:                  # noqa: BLE001
             # Leave the state file: the deadman must still be able to undo

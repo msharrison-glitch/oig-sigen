@@ -130,10 +130,11 @@ def shared_sigen_client():
     global _sigen_client
     import sigencloud
     # Off-switch, read from .env so it survives a reboot. Added 2026-12-24
-    # when Sigen began answering password logins with an MFA code: every
-    # expired session made this process log in again and send the owner a
-    # code, until Sigen refused with 2005 "sent too frequently". The AGENT
-    # shares the account and needs its logins far more than this page does.
+    # when Sigen began demanding an emailed code for password sign-ins and
+    # refused a re-login with 2005 "sent too frequently". Normally unneeded
+    # now: all processes share sigencloud's saved session, renewed by refresh
+    # token (see `sigencloud.py --verify`). Kept for a future lockout, since
+    # the AGENT needs the account far more than this page does.
     from config import load_env
     if (load_env().get("DASHBOARD_SIGEN_CLOUD") or "").lower() == "off":
         raise sigencloud.SigenCloudError(
@@ -2951,7 +2952,8 @@ def money_block(c: dict, expected_half_hours: int) -> str:
                 f'<p class="empty">Measured lag: import about 14 hours, '
                 f'export about 38, so a day is only fully priced two days '
                 f'later. An empty line here means unpublished, not unearned '
-                f'&mdash; the Plant figures below are measured now.</p>')
+                f'&mdash; the plant\'s own figures under Balance are measured '
+                f'now.</p>')
 
     # THE TWO SERIES SETTLE AT DIFFERENT SPEEDS, and judging them together
     # hides the case that matters. Observed 2026-09-20: import for the 19th
@@ -2979,8 +2981,8 @@ def money_block(c: dict, expected_half_hours: int) -> str:
         note = (f'<p class="empty">Export settles later than import &mdash; '
                 f'{exp_pct:.0f}% of this period\'s export half hours have '
                 f'reached the meter against {imp_pct:.0f}% of import, so the '
-                f'income here is not yet what was earned. Compare the Plant '
-                f'figures below.</p>')
+                f'income here is not yet what was earned. Compare the plant\'s '
+                f'own figures under Balance.</p>')
 
     net = c.get("net", 0.0)
     # Negative net means income exceeded cost.

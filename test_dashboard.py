@@ -298,7 +298,7 @@ def main() -> int:
     check("and a barely-settled series claims nothing",
           "not published yet" in early, True)
     check("and points at the plant figures instead",
-          "Plant figures below" in early, True)
+          "own figures under Balance" in early, True)
 
     partial = dict(good, half_hours=60)
     mid = dashboard.money_block(partial, 96)

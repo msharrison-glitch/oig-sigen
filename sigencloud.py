@@ -62,9 +62,39 @@ PW_IV = b"sigensigensigenp"
 
 TIMEOUT = 30.0
 
+# The saved session, shared by every process on this host (agent, dashboard,
+# --deadman). Added 2026-12-24 after Sigen answered a password sign-in with
+# error 2005 "mfa verification code sent too frequently" (the owner received
+# no code, so what triggers it is not known). Before this, every process
+# signed in with the PASSWORD whenever it started or its token expired, under
+# a brand-new device id each time. Now: one device id, kept; the token is
+# reused across processes and restarts; an expired one is renewed with the
+# refresh token; the password is the last resort, and after a refusal it is
+# not tried again for PASSWORD_COOLDOWN.
+SESSION_FILE = ".sigen-session.json"
+PASSWORD_COOLDOWN = 20 * 60          # seconds
+EXPIRY_MARGIN = 120                  # renew this long before the stated expiry
+
 
 class SigenCloudError(RuntimeError):
     pass
+
+
+class MfaRequired(SigenCloudError):
+    """The password was right but Sigen wants an emailed code (code 2001).
+
+    Sigen began demanding this on 2026-12-24 for sign-ins from a device it
+    does not know. Answering it (`verify_mfa`, or `sigencloud.py --verify`
+    by hand) yields an ordinary token pair; after that the refresh token
+    keeps the session alive without the password.
+    """
+
+    def __init__(self, payload: dict):
+        super().__init__(f"API error: {payload}")
+        data = payload.get("data") or {}
+        self.challenge_id = str(data.get("challenge_id") or "")
+        self.masked_target = str(data.get("masked_target") or "")
+        self.expires_in = int(data.get("expires_in") or 300)
 
 
 def encrypt_password(password: str) -> str:
@@ -88,8 +118,8 @@ def encrypt_password(password: str) -> str:
 
 
 class SigenCloud:
-    def __init__(self, username: str, password: str,
-                 region: str = "eu") -> None:
+    def __init__(self, username: str, password: str, region: str = "eu",
+                 session_path=None):
         if region not in REGION_BASE_URLS:
             raise SigenCloudError(
                 f"unsupported region {region!r}; expected one of "
@@ -98,10 +128,21 @@ class SigenCloud:
         self.password = encrypt_password(password)
         self.region = region
         self.base = REGION_BASE_URLS[region]
-        self.user_device_id = str(int(time.time() * 1000))
         self.session_id = str(uuid.uuid4())
         self.token: str | None = None
+        self.refresh_token: str | None = None
+        self.expires_at = 0.0
         self.station_id: int | None = None
+        # Set by a caller that must not wait out the password cooldown: the
+        # restore that stops a charge. Failing to stop one costs peak rate;
+        # one extra sign-in attempt costs at most a verification code.
+        self.urgent = False
+        self.session_path = session_path
+        saved = self._load_session()
+        self.user_device_id = (saved.get("device_id")
+                               or str(int(time.time() * 1000)))
+        if session_path is not None and not saved.get("device_id"):
+            self._save_session(device_id=self.user_device_id)
 
     # -- plumbing ---------------------------------------------------------
 
@@ -176,8 +217,8 @@ class SigenCloud:
             if exc.code == 424 and _reauth and basic is None:
                 print(f"sigencloud: token expired ({detail!r:.60}), "
                       "re-authenticating", file=sys.stderr, flush=True)
-                self.token = None
-                self.login()
+                rejected, self.token = self.token, None
+                self.login(rejected=rejected)
                 return self._call(method, path, body=body, form=form,
                                   basic=basic, _reauth=False)
             raise SigenCloudError(f"HTTP {exc.code}: {detail!r}")
@@ -185,29 +226,121 @@ class SigenCloud:
             raise SigenCloudError(f"cannot reach {url}: {exc.reason}")
         except ValueError as exc:
             raise SigenCloudError(f"unparseable response: {exc}")
+        if payload.get("code") == 2001:
+            raise MfaRequired(payload)
         if payload.get("code") not in (None, 0, 200):
             raise SigenCloudError(f"API error: {payload}")
         return payload
 
     # -- session ----------------------------------------------------------
 
-    def login(self) -> None:
-        payload = self._call("POST", "auth/oauth/token", _reauth=False, form={
-            "scope": "server",
-            "grant_type": "password",
-            "userDeviceId": self.user_device_id,
-            "username": self.username,
-            "password": self.password,
-        }, basic=("sigen", "sigen"))
+    def _load_session(self) -> dict:
+        if self.session_path is None:
+            return {}
+        try:
+            data = json.loads(self.session_path.read_text())
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def _save_session(self, **updates) -> None:
+        """Merge into the file atomically, 0600: it holds a live token."""
+        if self.session_path is None:
+            return
+        data = self._load_session()
+        data.update(updates)
+        tmp = self.session_path.with_name(self.session_path.name + ".tmp")
+        try:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w") as f:
+                json.dump(data, f)
+            os.replace(tmp, self.session_path)
+        except OSError as exc:
+            print(f"sigencloud: could not save the session ({exc})",
+                  file=sys.stderr, flush=True)
+
+    def _grant(self, form: dict) -> None:
+        payload = self._call("POST", "auth/oauth/token", _reauth=False,
+                             form={"scope": "server", **form},
+                             basic=("sigen", "sigen"))
         data = payload.get("data") or {}
         token = data.get("access_token")
         if not token:
             raise SigenCloudError(f"no access_token in response: {payload}")
         self.token = token
+        self.refresh_token = data.get("refresh_token") or self.refresh_token
+        self.expires_at = time.time() + float(data.get("expires_in") or 43200)
+        self._save_session(access_token=self.token,
+                           refresh_token=self.refresh_token,
+                           expires_at=self.expires_at,
+                           password_failed_at=None, password_error=None)
+
+    def login(self, rejected: str | None = None) -> None:
+        """Get a usable token, using the password only as the last resort.
+
+        1. The saved session, if another process (or an earlier run of this
+           one) holds a token that is not expired and not the one the server
+           just rejected.
+        2. The refresh token.
+        3. The password -- unless one was refused within PASSWORD_COOLDOWN
+           and this is not urgent, in which case raise rather than ask again.
+        """
+        saved = self._load_session()
+        token = saved.get("access_token")
+        if (token and token != rejected
+                and float(saved.get("expires_at") or 0) > time.time()
+                + EXPIRY_MARGIN):
+            self.token = token
+            self.refresh_token = saved.get("refresh_token")
+            self.expires_at = float(saved["expires_at"])
+            return
+        refresh = saved.get("refresh_token") or self.refresh_token
+        if refresh:
+            try:
+                self._grant({"grant_type": "refresh_token",
+                             "refresh_token": refresh})
+                return
+            except SigenCloudError as exc:
+                print(f"sigencloud: refresh refused ({exc!s:.120}); "
+                      "falling back to the password", file=sys.stderr,
+                      flush=True)
+        failed = saved.get("password_failed_at")
+        if (failed and not self.urgent
+                and time.time() - float(failed) < PASSWORD_COOLDOWN):
+            raise SigenCloudError(
+                f"password sign-in paused for "
+                f"{PASSWORD_COOLDOWN // 60} min after a refusal at "
+                f"{datetime.fromtimestamp(float(failed)):%H:%M}: "
+                f"{saved.get('password_error')}")
+        try:
+            self._grant({"grant_type": "password",
+                         "userDeviceId": self.user_device_id,
+                         "user_device_id": self.user_device_id,
+                         "username": self.username,
+                         "password": self.password})
+        except SigenCloudError as exc:
+            self._save_session(password_failed_at=time.time(),
+                               password_error=str(exc)[:200])
+            raise
+
+    def verify_mfa(self, challenge_id: str, code: str) -> None:
+        """Answer an MfaRequired challenge with the emailed code.
+
+        Form fields as the mySigen web app sends them (build b155,
+        2026-12-24): grant_type=login_mfa, challenge_id, verification_code,
+        user_device_id. The device-key fields it can also send (trusted
+        device registration) are optional and not used here.
+        """
+        self._grant({"grant_type": "login_mfa",
+                     "challenge_id": challenge_id,
+                     "verification_code": code.strip(),
+                     "user_device_id": self.user_device_id,
+                     "userDeviceId": self.user_device_id})
 
     def ensure(self) -> None:
-        if self.token is None:
-            self.login()
+        if self.token is None or (self.expires_at and time.time()
+                                  > self.expires_at - EXPIRY_MARGIN):
+            self.login(rejected=self.token)
         if self.station_id is None:
             data = self._call("GET", "device/owner/station/home").get("data") or {}
             self.station_id = data.get("stationId")
@@ -402,6 +535,8 @@ def deadman(client: "SigenCloud | None" = None) -> int:
         clear_cloud_state()
         return 0
     client = client or client_from_env()
+    # A stranded charge: worth a password attempt even inside the cooldown.
+    client.urgent = True
     current = client.current_mode()
     if current.get("currentMode") == restore_to:
         # Already back where it belongs; nothing to undo.
@@ -429,7 +564,28 @@ def client_from_env() -> SigenCloud:
         raise ConfigError(
             "SIGEN_CLOUD_USERNAME and SIGEN_CLOUD_PASSWORD are not set in "
             ".env. These are your mySigen app login.")
-    return SigenCloud(user, pw, env.get("SIGEN_CLOUD_REGION", "eu") or "eu")
+    return SigenCloud(user, pw, env.get("SIGEN_CLOUD_REGION", "eu") or "eu",
+                      session_path=state_path(SESSION_FILE))
+
+
+def verify_interactively(c: SigenCloud) -> int:
+    """One supervised sign-in: password, then the emailed code if asked."""
+    c.urgent = True          # a person is at the keyboard: skip the cooldown
+    try:
+        c.login()
+    except MfaRequired as mfa:
+        print(f"\n  Sigen has emailed a code to {mfa.masked_target or 'the account'}"
+              f" (valid {mfa.expires_in // 60} min).")
+        code = input("  Code: ").strip()
+        if not code:
+            print("no code entered; nothing saved", file=sys.stderr)
+            return 1
+        c.verify_mfa(mfa.challenge_id, code)
+    c.ensure()
+    mode = c.current_mode()
+    print(f"\n  signed in and saved. station {c.station_id}, current mode "
+          f"{mode.get('currentMode')} (profile {mode.get('currentProfileId')})")
+    return 0
 
 
 def main() -> int:
@@ -439,6 +595,9 @@ def main() -> int:
     ap.add_argument("--set", metavar="LABEL",
                     help="select a mode by its label (WRITES)")
     ap.add_argument("--raw", action="store_true")
+    ap.add_argument("--verify", action="store_true",
+                    help="sign in by hand, typing the code Sigen emails, and "
+                         "save the session for the agent and dashboard")
     ap.add_argument("--deadman", action="store_true",
                     help="restore the previous mode if a charge selection "
                          "has outlived its slot (for cron)")
@@ -447,6 +606,8 @@ def main() -> int:
         if args.deadman:
             return deadman()
         c = client_from_env()
+        if args.verify:
+            return verify_interactively(c)
         if args.list or args.set:
             data = c.modes()
             if args.raw:
